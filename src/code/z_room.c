@@ -597,6 +597,27 @@ s32 Room_RequestNewRoom(PlayState* play, RoomContext* roomCtx, s32 index) {
     return false;
 }
 
+#if PLATFORM_PSP
+/* The US asset pack drops both East Clock Town pole translations and
+ * points their matrix commands at the room header. Reconstruct each from
+ * the bottom edge of its culling box, leaving the yaw billboard intact. */
+static void Room_RestoreTownPole(u8* room, u32 commandOffset, u32 matrixOffset) {
+    Gfx* command = (Gfx*)(room + commandOffset);
+    u32 boundsOffset = commandOffset - 2 * sizeof(Gfx) - 8 * sizeof(Vtx);
+    Vtx* bounds = (Vtx*)(room + boundsOffset);
+    MtxF transform;
+
+    if ((command[-2].words.w0 == 0x01008010) && (command[-2].words.w1 == (0x03000000 | boundsOffset)) &&
+        (command->words.w0 == 0xDA380000) && (command->words.w1 == 0x03000000) &&
+        (command[1].words.w1 == 0x01000040)) {
+        SkinMatrix_SetTranslate(&transform, (bounds[0].v.ob[0] + bounds[1].v.ob[0]) * 0.5f, bounds[0].v.ob[1],
+                                bounds[0].v.ob[2]);
+        Matrix_MtxFToMtx(&transform, (Mtx*)(room + matrixOffset));
+        command->words.w1 = 0x03000000 | matrixOffset;
+    }
+}
+#endif
+
 /**
  * Completes room initialization for the room requested by a call to Room_RequestNewRoom.
  * This function does not block the thread if the room data is still being transferred.
@@ -610,6 +631,13 @@ s32 Room_ProcessRoomRequest(PlayState* play, RoomContext* roomCtx) {
             roomCtx->curRoom.segment = roomCtx->roomRequestAddr;
             gSegments[0x03] = OS_K0_TO_PHYSICAL(roomCtx->curRoom.segment);
 
+#if PLATFORM_PSP
+            if ((play->sceneId == SCENE_TOWN) && (roomCtx->curRoom.num == 0) &&
+                (play->roomList.romFiles[0].vromEnd - play->roomList.romFiles[0].vromStart >= 0xA3E8)) {
+                Room_RestoreTownPole(roomCtx->curRoom.segment, 0x4DE8, 0x920);
+                Room_RestoreTownPole(roomCtx->curRoom.segment, 0xA3D8, 0x8E0);
+            }
+#endif
             Scene_ExecuteCommands(play, roomCtx->curRoom.segment);
             func_80123140(play, GET_PLAYER(play));
             Actor_SpawnTransitionActors(play, &play->actorCtx);

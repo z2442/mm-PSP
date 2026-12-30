@@ -23,6 +23,17 @@
 static void KaleidoScope_SetPspSegmentBase(s32 segment, void* base) {
     gSegments[segment] = (base != NULL) ? OS_K0_TO_PHYSICAL(base) : 0;
 }
+
+/* Segment 0x0B contains only big-endian display lists. Convert both words
+ * of each command so the panel's G_ENDDL returns to the cursor draw. */
+static void KaleidoScope_ConvertPanelDLs(u8* segment) {
+    u32* words = (u32*)segment;
+    size_t count = SEGMENT_ROM_SIZE(icon_item_vtx_static) / sizeof(*words);
+
+    for (size_t i = 0; i < count; i++) {
+        words[i] = __builtin_bswap32(words[i]);
+    }
+}
 #endif
 
 #pragma increment_block_number "n64-us:128"
@@ -2934,6 +2945,9 @@ void KaleidoScope_Update(PlayState* play) {
             pauseCtx->iconItemVtxSegment = (void*)ALIGN16((uintptr_t)pauseCtx->nameSegment + 0xA00);
             DmaMgr_RequestSync(pauseCtx->iconItemVtxSegment, SEGMENT_ROM_START(icon_item_vtx_static),
                                SEGMENT_ROM_SIZE(icon_item_vtx_static));
+#if PLATFORM_PSP
+            KaleidoScope_ConvertPanelDLs(pauseCtx->iconItemVtxSegment);
+#endif
 
             pauseCtx->unk_2B6 = 255;
             pauseCtx->unk_2B7 = 255;
@@ -3484,6 +3498,9 @@ void KaleidoScope_Update(PlayState* play) {
             pauseCtx->iconItemVtxSegment = (void*)ALIGN16((uintptr_t)pauseCtx->nameSegment + 0xA00);
             DmaMgr_RequestSync(pauseCtx->iconItemVtxSegment, SEGMENT_ROM_START(icon_item_vtx_static),
                                SEGMENT_ROM_SIZE(icon_item_vtx_static));
+#if PLATFORM_PSP
+            KaleidoScope_ConvertPanelDLs(pauseCtx->iconItemVtxSegment);
+#endif
 
             pauseCtx->state = PAUSE_STATE_OWL_WARP_3;
             sGameOverRectPosY = 98;

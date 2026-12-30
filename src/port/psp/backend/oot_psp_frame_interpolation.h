@@ -3,6 +3,8 @@
 
 /* Render history owns copies of transforms, never pointers into an old graphics
  * arena. Simulation, collision, animation events and display lists stay intact. */
+/* PSP-1000 disables interpolation to save its 800 KiB history. */
+void OotPspFrameInterpolation_Init(void);
 void OotPspFrameInterpolation_Reset(void);
 void OotPspFrameInterpolation_Begin(const void* state, int scene, int room, int camera, int enabled);
 void OotPspFrameInterpolation_SetContext(int scene, int room, int camera);

@@ -21,6 +21,7 @@
 #define OOT_PSP_TRANSFORM_ZERO_SELECTOR    56U
 #define OOT_PSP_TRANSFORM_MAPPED_SELECTOR  57U
 #define OOT_PSP_IO_CHUNK_SIZE              0x4000U
+#define OOT_PSP_YAZ0_RING_SIZE             0x4000U
 #define OOT_PSP_IO_ZERO_RETRY_COUNT        16
 #define OOT_PSP_IO_ZERO_RETRY_USEC         1000
 
@@ -300,6 +301,144 @@ static s32 OotPspAssetBuilder_DecompressYaz0(const u8* input, size_t inputSize, 
     return true;
 }
 
+typedef struct OotPspYaz0Reader {
+    SceUID fd;
+    u32 offset;
+    size_t size;
+    size_t loaded;
+    size_t pos;
+    size_t length;
+    u8 buffer[OOT_PSP_IO_CHUNK_SIZE];
+} OotPspYaz0Reader;
+
+static s32 OotPspAssetBuilder_Yaz0ReadByte(OotPspYaz0Reader* reader) {
+    size_t remaining;
+    size_t chunk;
+
+    if (reader->pos == reader->length) {
+        remaining = reader->size - reader->loaded;
+        if (remaining == 0) {
+            return -1;
+        }
+        chunk = remaining < sizeof(reader->buffer) ? remaining : sizeof(reader->buffer);
+        if (!OotPspAssetBuilder_ReadAt(reader->fd, reader->offset + (u32)reader->loaded, reader->buffer, chunk)) {
+            return -1;
+        }
+        reader->loaded += chunk;
+        reader->pos = 0;
+        reader->length = chunk;
+    }
+    return reader->buffer[reader->pos++];
+}
+
+static s32 OotPspAssetBuilder_Yaz0StoreByte(u8* ring, size_t* pos, size_t* produced, size_t* flushed,
+                                            u8 value, SceUID outputFd, u32 outputOffset) {
+    const size_t mask = OOT_PSP_YAZ0_RING_SIZE - 1;
+    size_t next = (*pos + 1) & mask;
+
+    ring[*pos] = value;
+    *pos = next;
+    (*produced)++;
+    if (next == 0) {
+        if (!OotPspAssetBuilder_WriteAt(outputFd, outputOffset + (u32)*flushed, ring,
+                                        OOT_PSP_YAZ0_RING_SIZE)) {
+            return false;
+        }
+        *flushed += OOT_PSP_YAZ0_RING_SIZE;
+    }
+    return true;
+}
+
+/* Decompress flags==0 assets directly to the pack. The 5.3 MiB Audiotable
+ * would otherwise need both compressed and uncompressed buffers in RAM. */
+static s32 OotPspAssetBuilder_ExtractCompressedAsset(SceUID romFd, SceUID outputFd, const OotPspDmaEntry* dma,
+                                                     u32 outputOffset, size_t outputSize) {
+    const size_t mask = OOT_PSP_YAZ0_RING_SIZE - 1;
+    u8 header[16];
+    u8 ring[OOT_PSP_YAZ0_RING_SIZE];
+    OotPspYaz0Reader reader;
+    size_t inputSize;
+    size_t produced = 0;
+    size_t flushed = 0;
+    size_t pos = 0;
+    u8 code = 0;
+    u32 validBits = 0;
+
+    if ((dma->romEnd < dma->romStart) || ((inputSize = (size_t)(dma->romEnd - dma->romStart)) < 16)) {
+        return false;
+    }
+    if (!OotPspAssetBuilder_ReadAt(romFd, dma->romStart, header, sizeof(header)) ||
+        (memcmp(header, "Yaz0", 4) != 0) || ((size_t)OotPspAssetBuilder_ReadBe32(header + 4) != outputSize)) {
+        return false;
+    }
+    reader.fd = romFd;
+    reader.offset = dma->romStart;
+    reader.size = inputSize;
+    reader.loaded = sizeof(header);
+    reader.pos = 0;
+    reader.length = 0;
+
+    while (produced < outputSize) {
+        if (validBits == 0) {
+            s32 value = OotPspAssetBuilder_Yaz0ReadByte(&reader);
+            if (value < 0) {
+                return false;
+            }
+            code = (u8)value;
+            validBits = 8;
+        }
+
+        if ((code & 0x80) != 0) {
+            s32 value = OotPspAssetBuilder_Yaz0ReadByte(&reader);
+            if (value < 0) {
+                return false;
+            }
+            if (!OotPspAssetBuilder_Yaz0StoreByte(ring, &pos, &produced, &flushed, (u8)value, outputFd,
+                                                  outputOffset)) {
+                return false;
+            }
+        } else {
+            s32 first = OotPspAssetBuilder_Yaz0ReadByte(&reader);
+            s32 second = OotPspAssetBuilder_Yaz0ReadByte(&reader);
+            size_t distance;
+            size_t length;
+
+            if ((first < 0) || (second < 0)) {
+                return false;
+            }
+            distance = (((size_t)(u8)first & 0x0F) << 8) | (u8)second;
+            length = (u8)first >> 4;
+            if (length == 0) {
+                s32 extra = OotPspAssetBuilder_Yaz0ReadByte(&reader);
+                if (extra < 0) {
+                    return false;
+                }
+                length = (size_t)(u8)extra + 0x12;
+            } else {
+                length += 2;
+            }
+            if ((distance + 1 > produced) || (length > outputSize - produced)) {
+                return false;
+            }
+            while (length-- != 0) {
+                u8 value = ring[(pos - (distance + 1)) & mask];
+                if (!OotPspAssetBuilder_Yaz0StoreByte(ring, &pos, &produced, &flushed, value, outputFd,
+                                                      outputOffset)) {
+                    return false;
+                }
+            }
+        }
+        code <<= 1;
+        validBits--;
+    }
+    if (pos != 0) {
+        if (!OotPspAssetBuilder_WriteAt(outputFd, outputOffset + (u32)flushed, ring, pos)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static s32 OotPspAssetBuilder_LoadAsset(SceUID romFd, const OotPspDmaEntry* dma, u8** output,
                                         size_t outputSize) {
     size_t storedSize = dma->romEnd != 0 ? dma->romEnd - dma->romStart : outputSize;
@@ -528,6 +667,12 @@ static s32 OotPspAssetBuilder_Build(SceUID romFd, const char* outputPath, const 
             if (!OotPspAssetBuilder_CopyUncompressedAsset(romFd, outputFd, dma->romStart, asset->fileOffset,
                                                            assetSize)) {
                 OotPspAssetBuilder_ShowError("Could not copy data from the ROM");
+                goto cleanup;
+            }
+        } else if ((asset->flags == 0) && !((dma->romStart == 0xFFFFFFFFU) && (dma->romEnd == 0xFFFFFFFFU))) {
+            if (!OotPspAssetBuilder_ExtractCompressedAsset(romFd, outputFd, dma, asset->fileOffset, assetSize)) {
+                snprintf(status, sizeof(status), "Could not extract %.36s", asset->name);
+                OotPspAssetBuilder_ShowError(status);
                 goto cleanup;
             }
         } else {

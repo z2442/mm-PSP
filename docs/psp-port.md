@@ -6,11 +6,14 @@ F3DEX2/GU renderer, audio mixer, controls, video output, and HOME menu from
 through `a7121761885c90111f07644d22aac60a0b8f94ca` (December 27, 2026).
 No sibling OoT checkout is needed.
 
-MM requires PSP-2000/3000/Go expanded memory, or PPSSPP with a Slim memory
-model. The EBOOT requests `MEMSIZE=1`. Its game arena remains 8 MiB, allocated
-at runtime separately from the 1 MiB newlib font/bootstrap heap. PSP-1000 is
-unsupported. Renderer storage and temporary conversion/cache allocations use
-separate user-partition blocks.
+MM runs on PSP-1000, PSP-2000/3000/Go, and PPSSPP with either memory model.
+The EBOOT requests `MEMSIZE=1`. PSP-2000/3000/Go use the 8 MiB game arena. On
+PSP-1000, which has 24 MiB of user RAM, the game arena is 6 MiB, the 1 MiB
+newlib font/bootstrap heap is unchanged, asset caches prefer the 4 MiB volatile
+partition, and the 60 FPS frame-interpolation history and material phase cache
+are disabled. Renderer storage and temporary conversion/cache allocations use
+separate user-partition blocks. Runtime on PSP-1000 hardware has not been
+verified yet.
 
 ## Build and install
 

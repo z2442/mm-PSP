@@ -41,11 +41,15 @@ static inline __attribute__((always_inline)) float MmPsp_Sqrtf(float value) {
 #define sqrt(value) MmPsp_Sqrtf((float)(value))
 #endif
 
-/* MM uses the N64 Expansion Pak layout, so reserve twice OoT's game heap. */
+/* MM uses the N64 Expansion Pak layout, so reserve twice OoT's game heap.
+ * PSP-1000 has 24 MiB of user RAM instead of 56 MiB, so it reserves a 6 MiB
+ * arena. Later models and unknown hardware keep the larger 8 MiB arena. */
 #define MM_PSP_SYSTEM_HEAP_SIZE (8U * 1024U * 1024U)
+#define MM_PSP_PHAT_SYSTEM_HEAP_SIZE (6U * 1024U * 1024U)
 #define OOT_PSP_SYSTEM_HEAP_SIZE MM_PSP_SYSTEM_HEAP_SIZE
 
 extern unsigned char* gMmPspSystemHeap;
+extern size_t gMmPspSystemHeapReservedSize;
 #define gOotPspSystemHeap gMmPspSystemHeap
 
 /* Field/type spellings used by the OoT libultra shim. */
@@ -62,9 +66,10 @@ static inline __attribute__((always_inline)) int OotPsp_IsSystemHeapRange(const 
     uintptr_t start = (uintptr_t)ptr;
     uintptr_t end;
     const uintptr_t heapStart = (uintptr_t)gMmPspSystemHeap;
-    const uintptr_t heapEnd = heapStart + MM_PSP_SYSTEM_HEAP_SIZE;
+    const uintptr_t heapEnd = heapStart + gMmPspSystemHeapReservedSize;
 
-    if ((gMmPspSystemHeap == NULL) || (ptr == NULL) || (size == 0) || (start > UINTPTR_MAX - size)) {
+    if ((gMmPspSystemHeap == NULL) || (gMmPspSystemHeapReservedSize == 0) || (ptr == NULL) || (size == 0) ||
+        (start > UINTPTR_MAX - size)) {
         return 0;
     }
 

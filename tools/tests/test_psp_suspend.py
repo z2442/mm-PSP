@@ -1033,19 +1033,19 @@ int main(void) {
         reset(models[i]);normalLimit=0;OotPsp_InitPackedAssetCache();
         assert(!sOotPspPackedCacheData && !volatileCalls && !lockCalls);
     }
-    // The Phat keeps normal-heap preference for pins and volatile fallback.
-    reset(0);assert(OotPsp_AllocCacheMemory(1024)==normal);
-    OotPsp_FreeCacheMemory(normal);assert(!lockCalls);
-    normalLimit=0;assert(OotPsp_AllocCacheMemory(1024)==volatileRam);
-    assert(lockCalls==1 && sOotPspVolatileCacheBytes==1024);
+    // The Phat prefers volatile RAM for caches and falls back to normal RAM.
+    reset(0);assert(OotPsp_AllocCacheMemory(1024)==volatileRam);
+    assert(lockCalls==1 && sOotPspVolatileCacheBytes==1024 && !normalCalls);
     OotPsp_FreeCacheMemory(volatileRam);assert(volatileFrees==1 && !sOotPspVolatileMemoryLocked);
+    volatileLimit=0;assert(OotPsp_AllocCacheMemory(1024)==normal);
+    OotPsp_FreeCacheMemory(normal);assert(normalFrees==1);
     reset(0);OotPsp_InitPackedAssetCache();
     assert(sOotPspPackedCacheData==volatileRam && !normalCalls);
     OotPsp_FreeCacheMemory(volatileRam);
     reset(0);volatileLimit=2*1024*1024;OotPsp_InitPackedAssetCache();
     assert(sOotPspPackedCacheData==volatileRam && sOotPspPackedCacheBlockCount==32 && volatileCalls==3);
     OotPsp_FreeCacheMemory(volatileRam);
-    puts("Cache memory: later/unknown models never use volatile RAM, heap-pressure fallback, Phat placement/free passed");
+    puts("Cache memory: later/unknown models use only normal RAM, Phat volatile-first placement and fallback passed");
 }
 '''
 

@@ -33,7 +33,8 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU);
  * deepest game call paths. */
 PSP_MAIN_THREAD_STACK_SIZE_KB(256);
 /* Keep enough bootstrap heap for intraFont's firmware PGF cache. MM's game
- * arena remains a separate 8 MiB user-partition allocation. */
+ * arena remains a separate user-partition allocation: 6 MiB on PSP-1000 and
+ * 8 MiB on later models. */
 PSP_HEAP_SIZE_KB(1024);
 
 s32 MmPspGame_Init(void);
@@ -186,15 +187,12 @@ int main(int argc, char** argv) {
         sceKernelExitGame();
         return 1;
     }
-    if (!MmPspGame_ReserveHeap()) {
-        pspDebugScreenPrintf("MM PSP could not allocate the 8 MiB game arena\n");
-        sceKernelDelayThread(3000000);
-        sceKernelExitGame();
-        return 1;
-    }
+    /* DVE initialization records the hardware model before any large
+     * allocations. PSP-1000 selects its smaller game arena later. */
+    (void)OotPspDve_Init(executablePath);
+    OotPspFrameInterpolation_Init();
     sceCtrlSetSamplingCycle(0);
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
-    (void)OotPspDve_Init(executablePath);
     OotPspVideo_Init(executablePath);
     OotPspHomeMenu_Init();
     if (!MmPspSetupCallbacks()) {
@@ -223,9 +221,19 @@ int main(int argc, char** argv) {
 #endif
     printf("mm-psp startup: assets ready\n");
 
+    /* Reserve the game arena after first-boot asset conversion and runtime
+     * patching. That leaves the full free user partition for the large
+     * Audiotable decode on PSP-1000. */
+    if (!MmPspGame_ReserveHeap()) {
+        pspDebugScreenPrintf("MM PSP could not allocate the game arena\n");
+        sceKernelDelayThread(3000000);
+        OotPspDve_Shutdown();
+        sceKernelExitGame();
+        return 1;
+    }
     OotPspControls_Load();
     if (!MmPspGame_Init()) {
-        pspDebugScreenPrintf("MM PSP could not allocate the 8 MiB game arena\n");
+        pspDebugScreenPrintf("MM PSP could not allocate the game arena\n");
         sceKernelDelayThread(3000000);
         OotPspDve_Shutdown();
         sceKernelExitGame();

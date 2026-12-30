@@ -148,7 +148,7 @@ static void MmPsp_RunGame(void) {
         if (nextOverlay != NULL) {
             nextOverlay = Graph_GetNextGameState(gameState);
         }
-        OotPspVideoThread_Wait();
+        OotPspRenderer_WaitIdle();
         OotPspFrameInterpolation_Reset();
         GameState_Destroy(gameState);
         free(gameState);

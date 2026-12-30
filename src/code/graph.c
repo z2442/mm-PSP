@@ -31,6 +31,7 @@ OSTime sGraphPrevUpdateEndTime;
 #include "oot_psp_audio_backend.h"
 #include "oot_psp_frame_interpolation.h"
 #include "oot_psp_video.h"
+#include "oot_psp_zone_profile.h"
 #endif
 
 void Graph_FaultClient(void) {
@@ -268,7 +269,12 @@ void Graph_ExecuteAndDraw(GraphicsContext* gfxCtx, GameState* gameState) {
                                           OotPspVideo_GetFrameRate() == 60);
     }
 #endif
-    GameState_Update(gameState);
+    {
+#if PLATFORM_PSP
+        OOT_PSP_ZONE(OOT_PSP_ZONE_GAME_UPDATE);
+#endif
+        GameState_Update(gameState);
+    }
 #if PLATFORM_PSP
     OotPspFrameInterpolation_End();
 #endif

@@ -5,6 +5,9 @@
 #include <string.h>
 #include <stdbool.h>
 #include <assert.h>
+#ifdef TARGET_VITA
+#include <arm_neon.h>
+#endif
 
 #ifndef _LANGUAGE_C
 #define _LANGUAGE_C
@@ -12,6 +15,7 @@
 #include "ultra64.h"
 #include "ultra64/gs2dex.h"
 
+#if defined(TARGET_PSP)
 #ifdef GU_PI
 #undef GU_PI
 #endif
@@ -20,6 +24,25 @@
 #include <pspgum.h>
 #include <pspkernel.h>
 #include "pspmath.h"
+#else
+#include "gfx_pc_gu.h"
+#include "oot_pc_platform.h"
+#endif
+
+/* The PC port renders through the PSP GE data path; gfx_pc_gu emulates the GE. */
+#if defined(TARGET_PSP) || defined(TARGET_PC)
+#define GFX_PSP_GE 1
+#else
+#define GFX_PSP_GE 0
+#endif
+
+/* gSegments holds K0-physical addresses on PSP; on PC OS_K0_TO_PHYSICAL is
+ * the identity, so the table already holds host pointers. */
+#if defined(TARGET_PC)
+#define GFX_GSEGMENT_K0BASE 0
+#else
+#define GFX_GSEGMENT_K0BASE K0BASE
+#endif
 
 #include "gfx_fast3d.h"
 #include "gfx_cc.h"
@@ -27,9 +50,13 @@
 #include "gfx_rendering_api.h"
 #include "gfx_psp_lighting.h"
 #include "gfx_screen_config.h"
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 #include "buffers.h"
 #include "oot_psp_frame_interpolation.h"
+#ifdef TARGET_PSP
+#include "oot_texture_animation.h"
+#endif
+#include "oot_psp_zone_profile.h"
 #endif
 #include "oot_port_macros.h"
 #include "oot_psp_asset_loader.h"
@@ -37,12 +64,28 @@
 #include "oot_psp_gfx_ext.h"
 #include "oot_psp_shadow.h"
 #include "oot_psp_memory.h"
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 #include "oot_psp_performance.h"
+#include "oot_psp_video.h"
 #include "oot_psp_video_thread.h"
+#if defined(TARGET_PSP)
+#include "gfx_psp_me_tex.h"
+#endif
 #endif
 #include "segmented_address.h"
 #include "sys_matrix.h"
+#include "oot_psp_me_render.h"
+#include "oot_psp_me_render_tu.h"
+
+/* Segment table as it stood when the graphics task was submitted. With the
+ * Media Engine renderer the game may already be updating gSegments for the
+ * next tick; synchronous rendering captures the identical table. */
+static uintptr_t sGfxTaskSegments[NUM_SEGMENTS];
+
+void gfx_set_task_segments(const uintptr_t* segments) {
+    memcpy(sGfxTaskSegments, segments, sizeof(sGfxTaskSegments));
+}
+#define gSegments sGfxTaskSegments
 
 #define STRINGIFY(x) #x
 #define TOSTRING(x) STRINGIFY(x)
@@ -51,7 +94,7 @@
 
 #define SUPPORT_CHECK(x) assert(x)
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 /* Keep substantial display-list handlers out of gfx_run_dl().  That dispatch
  * loop is hot and needs to fit in the PSP's small instruction cache. */
 #define GFX_DL_HANDLER __attribute__((noinline))
@@ -106,7 +149,7 @@ extern void gfx_scegu_draw_texture_multiply_triangles_2d(float buf_vbo[], size_t
 extern float identity_matrix[4][4];
 extern Mtx D_01000000;
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 struct GfxCmdSnapshot {
     uintptr_t addr;
     uint32_t w0;
@@ -134,7 +177,7 @@ struct LoadedVertex {
     uint32_t lighting;
 } __attribute__((packed, aligned(16)));
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 typedef char LoadedVertex_vfpu_size_check[(sizeof(struct LoadedVertex) == 64) ? 1 : -1];
 typedef char LoadedVertex_normal_offset_check[(offsetof(struct LoadedVertex, normal) == 48) ? 1 : -1];
 typedef char LoadedVertex_lighting_offset_check[(offsetof(struct LoadedVertex, lighting) == 60) ? 1 : -1];
@@ -148,11 +191,187 @@ struct GfxVfpuTransformState {
     uint32_t fog_enabled;
     uint32_t lighting_enabled;
 };
+#if defined(TARGET_PSP)
 typedef char GfxVfpuTransformState_size_check[(sizeof(struct GfxVfpuTransformState) == 24) ? 1 : -1];
+#endif
 extern uint32_t gfx_clip_to_hyperplane_vfpu(struct LoadedVertex *dest, const struct LoadedVertex *source,
                                             const float plane[4], uint32_t inCount);
 extern void gfx_transform_vertices_vfpu(struct LoadedVertex* dest, const Vtx* source, uint32_t count,
                                         const struct GfxVfpuTransformState* state);
+
+/* Scalar transcriptions of gfx_transform_vfpu.s and gfx_clip_vfpu.s for the
+ * Media Engine, which has no VFPU. They write the same fields; reciprocals
+ * are exact divisions (test_psp_vertex_pipeline.py compares them). */
+static void gfx_transform_vertices_scalar(struct LoadedVertex* restrict dest, const Vtx* source, uint32_t count,
+                                          const struct GfxVfpuTransformState* state) {
+    const float (*m)[4] = state->model;
+    const float (*p)[4] = state->projection;
+
+#ifdef TARGET_VITA
+    /* Compute all four coordinates together while preserving the order of the sums. */
+    const float32x4_t m0 = vld1q_f32(m[0]), m1 = vld1q_f32(m[1]), m2 = vld1q_f32(m[2]), m3 = vld1q_f32(m[3]);
+    const float32x4_t p0 = vld1q_f32(p[0]), p1 = vld1q_f32(p[1]), p2 = vld1q_f32(p[2]), p3 = vld1q_f32(p[3]);
+#endif
+
+    for (; count != 0; count--, dest++, source++) {
+        const uint8_t* raw = (const uint8_t*)source;
+        uint8_t fog = 0;
+#ifdef TARGET_VITA
+        /* Widen XYZ and the unused flag together. Keep the coefficients
+         * in NEON lanes between the model and projection transforms. */
+        int16x4_t packed = vreinterpret_s16_u8(vld1_u8(raw));
+        float32x4_t xyz = vcvtq_f32_s32(vmovl_s16(packed));
+        float32x4_t model = vmulq_lane_f32(m0, vget_low_f32(xyz), 0);
+        model = vmlaq_lane_f32(model, m1, vget_low_f32(xyz), 1);
+        model = vmlaq_lane_f32(model, m2, vget_high_f32(xyz), 0);
+        model = vaddq_f32(model, m3);
+        float32x4_t clip = vmulq_lane_f32(p0, vget_low_f32(model), 0);
+        clip = vmlaq_lane_f32(clip, p1, vget_low_f32(model), 1);
+        clip = vmlaq_lane_f32(clip, p2, vget_high_f32(model), 0);
+        clip = vmlaq_lane_f32(clip, p3, vget_high_f32(model), 1);
+        vst1q_u8((uint8_t*)dest, vreinterpretq_u8_f32(model));
+        vst1q_u8((uint8_t*)dest + 16, vreinterpretq_u8_f32(clip));
+#else
+        const int16_t* ob = source->v.ob;
+        float model[4];
+        float clip[4];
+        int i;
+
+        for (i = 0; i < 4; i++) {
+            model[i] = (float)ob[0] * m[0][i] + (float)ob[1] * m[1][i] + (float)ob[2] * m[2][i] + m[3][i];
+        }
+        for (i = 0; i < 4; i++) {
+            clip[i] = model[0] * p[0][i] + model[1] * p[1][i] + model[2] * p[2][i] + model[3] * p[3][i];
+        }
+        dest->x = model[0];
+        dest->y = model[1];
+        dest->z = model[2];
+        dest->w = model[3];
+        dest->_x = clip[0];
+        dest->_y = clip[1];
+        dest->_z = clip[2];
+        dest->_w = clip[3];
+#endif
+        dest->color.a = raw[15];
+        if (state->fog_enabled && !(clip[3] <= 0.0f)) {
+            float f = (clip[2] / clip[3]) * state->fog_mul + state->fog_offset;
+            f = f < 0.0f ? 0.0f : (f > 255.0f ? 255.0f : f);
+            fog = (uint8_t)(int32_t)f;
+        }
+        dest->fog_alpha = fog;
+        if (state->lighting_enabled) {
+#ifdef TARGET_VITA
+            /* The high four bytes contain the signed normal and alpha. */
+            int16x4_t n = vget_high_s16(vmovl_s8(vld1_s8((const int8_t*)raw + 8)));
+            float32x4_t dir = vcvtq_f32_s32(vmovl_s16(n));
+            float32x4_t normal = vmulq_lane_f32(m0, vget_low_f32(dir), 0);
+            normal = vmlaq_lane_f32(normal, m1, vget_low_f32(dir), 1);
+            normal = vmlaq_lane_f32(normal, m2, vget_high_f32(dir), 0);
+            vst1_f32(dest->normal, vget_low_f32(normal));
+            vst1q_lane_f32(&dest->normal[2], normal, 2);
+#else
+            const float nx = (float)(int8_t)raw[12];
+            const float ny = (float)(int8_t)raw[13];
+            const float nz = (float)(int8_t)raw[14];
+            for (i = 0; i < 3; i++) {
+                dest->normal[i] = nx * m[0][i] + ny * m[1][i] + nz * m[2][i];
+            }
+#endif
+        } else {
+            dest->normal[0] = dest->normal[1] = dest->normal[2] = 0.0f;
+        }
+        dest->lighting = 0; /* the VFPU stores a zero fourth normal lane here */
+    }
+}
+
+static inline uint8_t gfx_clip_lerp_byte(uint32_t from, uint32_t to, float t) {
+    return (uint8_t)(int32_t)((float)from + ((float)to - (float)from) * t);
+}
+
+static void gfx_clip_intersect_scalar(struct LoadedVertex* out, const struct LoadedVertex* b,
+                                      const struct LoadedVertex* a, float t) {
+    int i;
+
+#ifdef TARGET_VITA
+    /* The first two vectors are model and clip coordinates. UVs follow. */
+    for (i = 0; i < 2; i++) {
+        float32x4_t start = vreinterpretq_f32_u8(vld1q_u8((const uint8_t*)b + i * 16));
+        float32x4_t end = vreinterpretq_f32_u8(vld1q_u8((const uint8_t*)a + i * 16));
+        float32x4_t result = vmlaq_n_f32(start, vsubq_f32(end, start), t);
+        vst1q_u8((uint8_t*)out + i * 16, vreinterpretq_u8_f32(result));
+    }
+#else
+    out->x = b->x + (a->x - b->x) * t;
+    out->y = b->y + (a->y - b->y) * t;
+    out->z = b->z + (a->z - b->z) * t;
+    out->w = b->w + (a->w - b->w) * t;
+    out->_x = b->_x + (a->_x - b->_x) * t;
+    out->_y = b->_y + (a->_y - b->_y) * t;
+    out->_z = b->_z + (a->_z - b->_z) * t;
+    out->_w = b->_w + (a->_w - b->_w) * t;
+#endif
+    out->u = b->u + (a->u - b->u) * t;
+    out->v = b->v + (a->v - b->v) * t;
+    for (i = 0; i < 3; i++) {
+        out->normal[i] = b->normal[i] + (a->normal[i] - b->normal[i]) * t;
+    }
+    out->lighting = b->lighting;
+    out->color.r = gfx_clip_lerp_byte(b->color.r, a->color.r, t);
+    out->color.g = gfx_clip_lerp_byte(b->color.g, a->color.g, t);
+    out->color.b = gfx_clip_lerp_byte(b->color.b, a->color.b, t);
+    out->color.a = gfx_clip_lerp_byte(b->color.a, a->color.a, t);
+    out->clip_rej = 0;
+    out->fog_alpha = gfx_clip_lerp_byte(b->fog_alpha, a->fog_alpha, t);
+}
+
+static uint32_t gfx_clip_to_hyperplane_scalar(struct LoadedVertex* dest, const struct LoadedVertex* source,
+                                              const float plane[4], uint32_t inCount) {
+    const union { uint32_t bits; float value; } epsilon = { 0x322BCC77U };
+    const struct LoadedVertex* b;
+    float bDot;
+    uint32_t outCount = 0;
+    uint32_t i;
+
+    if (inCount == 0) {
+        return 0;
+    }
+    b = &source[0];
+    bDot = b->_x * plane[0] + b->_y * plane[1] + b->_z * plane[2] + b->_w * plane[3];
+    for (i = 1; i <= inCount; i++) {
+        const struct LoadedVertex* a = &source[i == inCount ? 0 : i];
+        const float aDot = a->_x * plane[0] + a->_y * plane[1] + a->_z * plane[2] + a->_w * plane[3];
+
+        if (aDot > epsilon.value) {
+            if (!(bDot > epsilon.value)) {
+                gfx_clip_intersect_scalar(dest++, b, a, bDot / (bDot - aDot));
+                outCount++;
+            }
+        } else {
+            if (bDot > epsilon.value) {
+                gfx_clip_intersect_scalar(dest++, b, a, bDot / (bDot - aDot));
+                outCount++;
+            }
+            *dest++ = *a;
+            outCount++;
+        }
+        b = a;
+        bDot = aDot;
+    }
+    return outCount;
+}
+
+static inline void gfx_transform_vertices(struct LoadedVertex* dest, const Vtx* source, uint32_t count,
+                                          const struct GfxVfpuTransformState* state) {
+#if defined(TARGET_PSP)
+    if (OotPspMeRender_OnMe()) {
+        gfx_transform_vertices_scalar(dest, source, count, state);
+        return;
+    }
+    gfx_transform_vertices_vfpu(dest, source, count, state);
+#else
+    gfx_transform_vertices_scalar(dest, source, count, state);
+#endif
+}
 #endif
 
 typedef struct VertexColor {
@@ -166,37 +385,36 @@ typedef struct VertexColor {
 	unsigned short x, y, z;
 } VertexColor __attribute__((aligned(16)));
 
+/* Keep the hot cache keys naturally aligned on both MIPS processors. */
 struct TextureHashmapNode {
-    struct TextureHashmapNode *next;
-    
-    const uint8_t *texture_addr;
-    uint8_t fmt, siz;
-    uint16_t width, height;
+    struct TextureHashmapNode* next;
+    const uint8_t* texture_addr;
     uint32_t row_stride_bytes;
-    uint8_t source_nibble_offset;
-#if defined(TARGET_PSP)
+    uint32_t texture_id;
+#if GFX_PSP_GE
     uint32_t source_key;
     const uint8_t* palette_addr;
     uint32_t palette_key;
     uint32_t last_used_frame;
     uint16_t upload_width, upload_height;
 #endif
-    
-    uint32_t texture_id;
+    uint16_t width, height;
+    uint8_t fmt, siz;
+    uint8_t source_nibble_offset;
     uint8_t cms, cmt;
     uint8_t masks, maskt;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     uint8_t mirror_s, mirror_t;
     bool gpu_shadow;
 #endif
     bool linear_filter;
-} __attribute__((packed, aligned(4)));
+};
 static struct {
-    struct TextureHashmapNode *hashmap[1024];
-    struct TextureHashmapNode pool[512];
+    struct TextureHashmapNode *hashmap[2 * GFX_TEXTURE_CACHE_CAPACITY];
+    struct TextureHashmapNode pool[GFX_TEXTURE_CACHE_CAPACITY];
     uint32_t pool_pos;
 } gfx_texture_cache;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 static uint32_t sTextureCacheFrameSerial;
 #endif
 
@@ -243,6 +461,9 @@ struct TriPipelineState {
     bool color_mul_env;
     bool color_mul_prim;
     bool alpha_mul_env;
+#if OOT_PSP_ME_RENDER
+    bool simpleShade;
+#endif
     float tex_u_scale[2], tex_v_scale[2];
     float tex_u_bias[2], tex_v_bias[2];
 } __attribute__((aligned(4)));
@@ -270,7 +491,7 @@ static struct RSP {
     bool lights_changed;
     
     uint32_t geometry_mode;
-    uint32_t rdp_half_1;
+    uintptr_t rdp_half_1;
     int16_t fog_mul, fog_offset;
     
     struct {
@@ -279,7 +500,7 @@ static struct RSP {
     } texture_scaling_factor;
 
     void *segments[NUM_SEGMENTS];
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     struct GfxCmdSnapshot segment_cmd[NUM_SEGMENTS];
 #endif
     
@@ -289,7 +510,7 @@ static struct RSP {
 
 static struct RDP {
     const uint8_t *palette;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     uint32_t palette_key;
     const uint8_t* ci4_palette[16];
     uint32_t ci4_palette_key[16];
@@ -301,7 +522,7 @@ static struct RDP {
         uint8_t siz;
         uint32_t width;
         uint8_t tile_number;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
         struct GfxCmdSnapshot image_cmd;
         uint16_t tmem;
 #endif
@@ -313,7 +534,7 @@ static struct RDP {
         uint32_t source_size_bytes;
         uint32_t row_stride_bytes;
         uint8_t source_nibble_offset;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
         struct GfxCmdSnapshot image_cmd;
         struct GfxCmdSnapshot load_cmd;
 #endif
@@ -409,14 +630,21 @@ static bool dropped_frame;
 static const struct RGBA white_color = {0xff, 0xff, 0xff, 0xff};
 static OotPspHudAnchor sHudAnchor;
 static bool sHudViewportFullscreen = true;
+#if defined(TARGET_PSP)
+extern bool gfx_scegu_uses_full_display(void);
+static bool sFullDisplay;
+#endif
+static bool sStretchWorld;
 static float sNdcAspectScale = 1.0f;
 static float sWidescreenMarginPixels;
 static float sHudAnchorOffsetPixels;
 static float sHudAnchorOffsetNdc;
 static float sUploadedProjection[4][4] __attribute__((aligned(16)));
 static bool sUploadedProjectionValid;
+/* Effective GE projection decoded back to N64 clip-space depth. */
+static float sClipProjection[4][4] __attribute__((aligned(16)));
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 static uint8_t sInvalidTextureBuf[256] __attribute__((aligned(16))) = { 0xff, 0xff, 0xff, 0xff };
 static uint8_t sInvalidPaletteBuf[512] __attribute__((aligned(16))) = { 0xff, 0xff };
 static struct GfxCmdSnapshot sCurrentCmd;
@@ -443,6 +671,40 @@ static GfxSegmentAddressCacheEntry sSegmentAddressCache[GFX_SEGMENT_ADDRESS_CACH
 #endif
 extern u8 __bss_start[];
 
+#if defined(TARGET_PC)
+/* Every PC game pointer lies at or above 4 GiB (oot_pc_memory.c), so a
+ * native pointer can never be mistaken for a segmented address. */
+static inline bool gfx_addr_is_native(uintptr_t addr) {
+    return addr >= OOT_PC_LOW_ADDRESS_LIMIT;
+}
+
+static inline bool gfx_native_range_contains(uintptr_t value, size_t size) {
+    uintptr_t end;
+
+    if (size == 0) {
+        return false;
+    }
+
+    end = value + size;
+    return (end >= value) && (value >= OOT_PC_LOW_ADDRESS_LIMIT);
+}
+
+static inline bool gfx_normalize_native_range(uintptr_t value, size_t size, uintptr_t* normalized) {
+    if (!gfx_native_range_contains(value, size)) {
+        return false;
+    }
+    *normalized = value;
+    return true;
+}
+
+static inline bool gfx_normalize_native_addr(uintptr_t value, uintptr_t* normalized) {
+    if (!gfx_addr_is_native(value)) {
+        return false;
+    }
+    *normalized = value;
+    return true;
+}
+#else
 static inline bool gfx_addr_is_native(uintptr_t addr) {
     return (addr >= PSP_NATIVE_ADDR_START) && (addr < PSP_NATIVE_ADDR_END);
 }
@@ -531,6 +793,8 @@ static inline bool gfx_normalize_native_addr(uintptr_t value, uintptr_t* normali
     return false;
 }
 
+#endif
+
 static bool gfx_range_contains(uintptr_t value, size_t size, uintptr_t rangeStart, uintptr_t rangeEnd) {
     uintptr_t end;
 
@@ -559,20 +823,20 @@ static bool gfx_is_graph_pool_range(uintptr_t value, size_t size) {
     return false;
 }
 
+#if defined(TARGET_PSP)
 static bool gfx_is_static_prx_range(uintptr_t value, size_t size) {
     return gfx_range_contains(value, size, PSP_NATIVE_ADDR_START, (uintptr_t)__bss_start);
 }
-
-static bool gfx_is_loaded_external_range(uintptr_t value, size_t size) {
-    u32 flags;
-
-    return OotPsp_GetLoadedExternalAssetRangeFlags((const void*)value, size, &flags);
-}
+#endif
 
 static bool gfx_is_valid_native_dl_range(uintptr_t value, size_t size) {
     if (!gfx_native_range_contains(value, size)) {
         return false;
     }
+
+#if defined(TARGET_PC)
+    return true;
+#else
 
     if (gfx_is_static_prx_range(value, size)) {
         return true;
@@ -586,35 +850,14 @@ static bool gfx_is_valid_native_dl_range(uintptr_t value, size_t size) {
         return true;
     }
 
-    if (gfx_is_loaded_external_range(value, size)) {
-        return true;
-    }
-
-    return false;
+    return OotPsp_IsRuntimeByteRange((const void*)value, size);
+#endif
 }
 
 static bool gfx_is_valid_native_read_range(uintptr_t value, size_t size) {
-    if (!gfx_native_range_contains(value, size)) {
-        return false;
-    }
-
-    /*
-     * Keep this provenance set in sync with gfx_is_valid_native_dl_range().
-     * Display lists and texture staging data allocated from gOotPspSystemHeap can
-     * numerically look like segments 8-B.  If the heap is omitted here,
-     * seg_addr() translates a valid pointer through the active N64 segment and
-     * sends the renderer into unrelated frame data.
-     */
-    if (gfx_is_static_prx_range(value, size) || gfx_is_graph_pool_range(value, size) ||
-        OotPsp_IsSystemHeapRange((const void*)value, size)) {
-        return true;
-    }
-
-    if (OotPsp_IsRuntimeByteRange((const void*)value, size)) {
-        return true;
-    }
-
-    return gfx_is_loaded_external_range(value, size);
+    /* Display lists, loaded objects and staging data share owned storage.
+     * Byte layout and read validity do not depend on an asset registration. */
+    return gfx_is_valid_native_dl_range(value, size);
 }
 
 static inline bool gfx_is_valid_native_read_range_cached(uintptr_t value, size_t size) {
@@ -844,7 +1087,7 @@ static bool gfx_validate_texture_source(int tile, const char* context) {
 #endif
 
 static uint32_t gfx_texture_source_span_size(int tile) {
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     return gfx_loaded_texture_source_size(tile);
 #else
     return rdp.loaded_texture[tile].source_size_bytes != 0 ? rdp.loaded_texture[tile].source_size_bytes
@@ -939,7 +1182,7 @@ static inline uint16_t gfx_read_texture_source_be16(const uint8_t* addr, uint32_
     return (hi << 8) | lo;
 }
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 typedef struct psp_fast_t {
   float u,v;
   struct RGBA color;
@@ -966,7 +1209,15 @@ typedef union psp_fog_buffer_t {
 } psp_fog_buffer_t;
 typedef char psp_fog_color_t_size_check[(sizeof(psp_fog_color_t) == 16) ? 1 : -1];
 typedef char psp_fog_textured_t_size_check[(sizeof(psp_fog_textured_t) == 24) ? 1 : -1];
-static psp_fast_t buf_vbo[MAX_BUFFERED  * 3] __attribute__ ((aligned (32))); // 3 vertices in a triangle and 26 floats per vtx
+/* The current 3D batch is written directly into the GE vertex arena: buf_vbo
+ * points at an open arena reservation from the first emitted polygon until
+ * gfx_flush draws it. There is no staging copy. */
+#define GFX_BATCH_VERTEX_CAPACITY (MAX_BUFFERED * 3)
+static psp_fast_t* buf_vbo;
+extern void* gfx_scegu_reserve_batch_vertices(size_t maxBytes);
+extern void gfx_scegu_draw_batch_triangles(const void* vertices, size_t bytes, size_t numTris);
+extern void* gfx_scegu_copy_batch_vertices(const void* vertices, size_t bytes);
+extern void gfx_scegu_draw_copied_triangles(const void* vertices, size_t numTris);
 static psp_uv_t buf_vbo_tex1[MAX_BUFFERED * 3] __attribute__((aligned(32)));
 static psp_fog_buffer_t buf_vbo_fog __attribute__((aligned(32)));
 static uint8_t buf_vbo_fog_tex1_alpha[MAX_BUFFERED * 3] __attribute__((aligned(32)));
@@ -977,7 +1228,7 @@ static inline __attribute__((always_inline)) void gfx_two_texture_blend_pass_alp
 static float buf_vbo[MAX_BUFFERED * (26 * 3)] // 3 vertices in a triangle and 26 floats per vtx
 #endif
 
-#if defined(TARGET_PSP) && defined(OOTDEBUG)
+#if GFX_PSP_GE && defined(OOTDEBUG)
 static uint32_t sPerformanceCommandCount;
 static uint32_t sPerformanceInputTriangleCount;
 static uint32_t sPerformanceOutputTriangleCount;
@@ -993,7 +1244,7 @@ static uint32_t sPerformanceTextureUploadCount;
 static size_t buf_vbo_len;
 static size_t buf_num_vert;
 static size_t buf_vbo_num_tris;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 static bool sBatchHasVisibleFog;
 static unsigned int sBatchDepthBias;
 #endif
@@ -1008,8 +1259,30 @@ static uint32_t sCurrentLighting;
 
 static struct GfxWindowManagerAPI *gfx_wapi;
 static struct GfxRenderingAPI *gfx_rapi;
+#if OOT_PSP_ME_RENDER
+static struct GfxRenderingAPI* sOriginalApi;
+static struct GfxRenderingAPI sLocalApi;
 
-#if defined(TARGET_PSP)
+void gfx_bind_me_api(uintptr_t local, uintptr_t code, uintptr_t size) {
+    if (local) {
+        sOriginalApi = gfx_rapi;
+        /* The PSP rendering API is a table of 32-bit function pointers. */
+        uintptr_t addresses[sizeof(sLocalApi) / sizeof(uintptr_t)];
+        memcpy(addresses, gfx_rapi, sizeof(addresses));
+        for (unsigned i = 0; i < sizeof(addresses) / sizeof(*addresses); i++) {
+            uintptr_t offset = addresses[i] - code;
+            if (offset < size) addresses[i] = local + offset;
+        }
+        memcpy(&sLocalApi, addresses, sizeof(addresses));
+        gfx_rapi = &sLocalApi;
+    } else if (sOriginalApi) {
+        gfx_rapi = sOriginalApi;
+        sOriginalApi = NULL;
+    }
+}
+#endif
+
+#if GFX_PSP_GE
 static uint8_t psp_texture_stage_buf[256 * 256 * 4] __attribute__((aligned(16)));
 
 /* gEffFire combines a static I8 silhouette with a vertically scrolling I4 noise texture. The GU has one texture
@@ -1262,7 +1535,7 @@ static inline __attribute__((always_inline)) void gfx_upload_texture(int tile, c
     const bool mirror_s = gfx_texture_axis_needs_mirror(tileState->cms, tileState->masks, tileState->uls, tileState->lrs);
     const bool mirror_t = gfx_texture_axis_needs_mirror(tileState->cmt, tileState->maskt, tileState->ult, tileState->lrt);
 
-#if defined(TARGET_PSP) && defined(OOTDEBUG)
+#if GFX_PSP_GE && defined(OOTDEBUG)
     sPerformanceTextureUploadCount++;
 #endif
 
@@ -1391,12 +1664,19 @@ static const float NDCPlane[6][4] __attribute__((aligned(16))) =
 
 static uint32_t clipToHyperPlane( struct LoadedVertex *dest, const struct LoadedVertex *source, uint32_t inCount, const float plane[4] )
 {
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 	if (inCount == 0) {
 		return 0;
 	}
 
+#if defined(TARGET_PSP)
+	if (OotPspMeRender_OnMe()) {
+		return gfx_clip_to_hyperplane_scalar(dest, source, plane, inCount);
+	}
 	return gfx_clip_to_hyperplane_vfpu(dest, source, plane, inCount);
+#else
+	return gfx_clip_to_hyperplane_scalar(dest, source, plane, inCount);
+#endif
 #else
 	uint32_t outCount;
 	struct LoadedVertex *out;
@@ -1548,9 +1828,10 @@ void gfx_clip_single_vert(struct LoadedVertex* p_p_vertices, size_t* p_num_verti
 
 static void gfx_flush(void) {
     if (buf_vbo_len > 0) {
+        OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_FLUSH);
         //int num = buf_vbo_num_tris;
         //unsigned long t0 = get_time();
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
         const bool twoTextureBlend = rendering_state.tri_pipeline.two_texture_blend &&
                                      rendering_state.textures[0] != NULL && rendering_state.textures[1] != NULL;
         const bool twoTextureMultiply = twoTextureBlend && rendering_state.tri_pipeline.two_texture_multiply;
@@ -1604,14 +1885,18 @@ static void gfx_flush(void) {
 #endif
         gfx_rapi->set_depth_bias(sBatchDepthBias);
         gfx_scegu_set_lighting(sBatchUsesLighting ? &sBatchLighting : NULL);
-        gfx_rapi->draw_triangles((float *)buf_vbo, buf_vbo_len, buf_vbo_num_tris);
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
+        gfx_scegu_draw_batch_triangles(buf_vbo, buf_vbo_len, buf_vbo_num_tris);
         if (twoTextureBlend) {
+            /* The base pass is queued from the arena batch itself, so the
+             * overlay pass edits a separate copy. */
+            psp_fast_t* overlay = gfx_scegu_copy_batch_vertices(buf_vbo, buf_vbo_len);
+
             for (size_t i = 0; i < buf_num_vert; i++) {
-                buf_vbo[i].u = buf_vbo_tex1[i].u;
-                buf_vbo[i].v = buf_vbo_tex1[i].v;
+                overlay[i].u = buf_vbo_tex1[i].u;
+                overlay[i].v = buf_vbo_tex1[i].v;
                 if (!twoTextureMultiply) {
-                    buf_vbo[i].color.a = buf_vbo_tex1[i].alpha;
+                    overlay[i].color.a = buf_vbo_tex1[i].alpha;
                 }
             }
 
@@ -1621,10 +1906,10 @@ static void gfx_flush(void) {
              * recorded independently. */
             gfx_rapi->select_texture(1, rendering_state.textures[1]->texture_id);
             if (twoTextureMultiply) {
-                gfx_rapi->draw_texture_multiply_triangles((float *)buf_vbo, buf_vbo_len,
+                gfx_rapi->draw_texture_multiply_triangles((float *)overlay, buf_vbo_len,
                                                           buf_vbo_num_tris);
             } else {
-                gfx_rapi->draw_triangles((float *)buf_vbo, buf_vbo_len, buf_vbo_num_tris);
+                gfx_scegu_draw_copied_triangles(overlay, buf_vbo_num_tris);
                 gfx_rapi->set_use_alpha(rendering_state.alpha_blend);
             }
             gfx_rapi->select_texture(0, rendering_state.textures[0]->texture_id);
@@ -1683,7 +1968,7 @@ static void gfx_flush(void) {
         buf_vbo_len = 0;
         buf_num_vert = 0;
         buf_vbo_num_tris = 0;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
         sBatchHasVisibleFog = false;
         sBatchDepthBias = 0;
 #endif
@@ -1710,7 +1995,7 @@ static uint8_t gfx_cc_pick_vertex_color_source(const uint8_t components[4], cons
         return CC_0;
     }
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     /* PSP GU has one primary color; approximate UI foreground/background texture blends with the foreground. */
     if ((components[0] == CC_PRIM) && (components[1] == CC_ENV) && (components[3] == CC_ENV) &&
         ((components[2] == CC_TEXEL0) || (components[2] == CC_TEXEL0A) || (components[2] == CC_TEXEL1))) {
@@ -1769,7 +2054,7 @@ static void gfx_generate_cc(struct ColorCombiner *comb, uint32_t cc_id) {
     gfx_cc_get_features(shader_id, &cc_features);
     comb->cc_id = cc_id;
     comb->prg = gfx_lookup_or_create_shader_program(shader_id);
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     const bool collapse_tex1 = cc_features.used_textures[0] && cc_features.used_textures[1];
 
     comb->used_textures[0] = cc_features.used_textures[0];
@@ -1868,7 +2153,7 @@ static inline void gfx_color_mul_prim(struct RGBA* color) {
     color->b = gfx_color_mul_channel(color->b, rdp.prim_color.b);
 }
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 static inline __attribute__((always_inline)) void gfx_two_texture_blend_pass_alphas(
     uint8_t surfaceAlpha, uint8_t mixAlpha, bool blendTextureAlpha,
     bool uncompensatedTextureAlpha, uint8_t* baseAlpha, uint8_t* overlayAlpha) {
@@ -2007,7 +2292,7 @@ extern void texman_clear(void);
 extern void texman_upload(int width, int height, unsigned int type, const void* buffer);
 extern int texman_vram_space_available(unsigned int size);
 extern int texman_texture_slot_available(void);
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 extern void gfx_scegu_sync_texture_cache(void);
 extern void gfx_scegu_apply_vismono(uint8_t primR, uint8_t primG, uint8_t primB, uint8_t alpha,
                                     uint8_t envR, uint8_t envG, uint8_t envB);
@@ -2017,7 +2302,7 @@ static uint32_t gfx_texture_import_width(int tile);
 static uint32_t gfx_texture_import_height(int tile);
 static void gfx_texture_import_dimensions(int tile, uint32_t* width, uint32_t* height);
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 static unsigned int gfx_texture_cache_upload_type(uint32_t fmt, uint32_t siz) {
     if (((fmt == G_IM_FMT_RGBA) && (siz == G_IM_SIZ_16b)) || (fmt == G_IM_FMT_CI)) {
         return GU_PSM_5551;
@@ -2055,6 +2340,10 @@ static unsigned int gfx_texture_cache_upload_size(uint16_t width, uint16_t heigh
         upload_height = height;
     }
 
+#ifdef TARGET_VITA
+    /* GXM linear RGBA8 textures use an eight-pixel row alignment. */
+    return ((upload_width + 7U) & ~7U) * upload_height * 4U;
+#else
     /* The GE rounds each texture row to a 16-byte stride. Tiny intensity
      * maps need that storage too, even though their sampling width is 8. */
     upload_size = (((size_t)upload_width * bytes_per_pixel + 15) & ~(size_t)15) * upload_height;
@@ -2064,12 +2353,13 @@ static unsigned int gfx_texture_cache_upload_size(uint16_t width, uint16_t heigh
     }
 
     return (unsigned int)upload_size;
+#endif
 }
 #endif
 
 static void gfx_texture_cache_reset(void) {
     texman_clear();
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     for (uint32_t i = 0; i < ARRAY_COUNTU(sFlameAtlasCache); i++) {
         sFlameAtlasCache[i].textureId = 0;
         sFlameAtlasCache[i].textureValid = false;
@@ -2080,7 +2370,8 @@ static void gfx_texture_cache_reset(void) {
     rendering_state.bound_texture_tile = -1;
 #endif
     gfx_texture_cache.pool_pos = 0;
-    memset(gfx_texture_cache.pool, 0, sizeof(gfx_texture_cache.pool));
+    /* The hash heads are the only entry points. Each new node below
+     * initializes every field, so clearing the entire pool is redundant. */
     memset(gfx_texture_cache.hashmap, 0, sizeof(gfx_texture_cache.hashmap));
     rdp.textures_changed[0] = true;
     rdp.textures_changed[1] = true;
@@ -2091,7 +2382,7 @@ static void gfx_texture_cache_reset(void) {
 
 static void gfx_texture_cache_clear(void) {
     gfx_flush();
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     /* gfx_flush only emits the pending draw. The GU may still be sampling the
      * old texture allocations, so wait before texman_clear recycles their VRAM. */
     gfx_scegu_sync_texture_cache();
@@ -2100,7 +2391,7 @@ static void gfx_texture_cache_clear(void) {
 }
 
 void gfx_invalidate_texture_cache(void) {
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     OotPspVideoThread_Wait();
 #endif
     /* A PSP display-route change reinitializes the GU and may disturb texture
@@ -2118,7 +2409,7 @@ static bool gfx_texture_cache_lookup(int tile, struct TextureHashmapNode **n, co
     const struct TextureHashmapNode* previousNode = *n;
 
     *uploadInPlace = false;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     const TextureTileState* tileState = gfx_get_texture_tile(tile);
     const uint32_t source_span_size = gfx_texture_source_span_size(tile);
     const uint32_t source_key = OotPsp_GetExternalAssetRangeSerial(orig_addr, source_span_size);
@@ -2137,7 +2428,12 @@ static bool gfx_texture_cache_lookup(int tile, struct TextureHashmapNode **n, co
 #else
     const bool dynamic_source = false;
 #endif
-    hash = (hash >> 5) & 0x3ff;
+#if OOT_PSP_ME_RENDER
+    /* Texture sources often share their lower bits due to tile alignment.
+     * Fold the page number into the bucket before dropping alignment bits. */
+    hash ^= (uintptr_t)orig_addr >> 9;
+#endif
+    hash = (hash >> 5) % (2 * GFX_TEXTURE_CACHE_CAPACITY);
     node = &gfx_texture_cache.hashmap[hash];
     uint32_t importWidth;
     uint32_t importHeight;
@@ -2151,13 +2447,13 @@ static bool gfx_texture_cache_lookup(int tile, struct TextureHashmapNode **n, co
             && (*node)->width == width && (*node)->height == height
             && (*node)->row_stride_bytes == rdp.loaded_texture[tile].row_stride_bytes
             && (*node)->source_nibble_offset == rdp.loaded_texture[tile].source_nibble_offset
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
             && (*node)->source_key == source_key && (*node)->palette_addr == palette_addr
             && (*node)->mirror_s == mirror_s && (*node)->mirror_t == mirror_t
             && (*node)->gpu_shadow == (rdp.loaded_texture[tile].shadow != NULL)
 #endif
         ) {
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
             const bool paletteChanged = uses_palette && ((*node)->palette_key != palette_key);
             const bool needsUpload = dynamic_source || paletteChanged;
 
@@ -2187,7 +2483,7 @@ static bool gfx_texture_cache_lookup(int tile, struct TextureHashmapNode **n, co
              * existing allocation. Palette content is deliberately excluded
              * from the bucket hash so animated TLUTs do not allocate one full
              * converted texture per palette version and exhaust the cache. */
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
             (*node)->last_used_frame = sTextureCacheFrameSerial;
             if (needsUpload) {
                 (*node)->palette_key = palette_key;
@@ -2206,7 +2502,7 @@ static bool gfx_texture_cache_lookup(int tile, struct TextureHashmapNode **n, co
         return false;
     }
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     const unsigned int uploadSize = rdp.loaded_texture[tile].shadow != NULL ? OOT_PSP_SHADOW_TEXTURE_BYTES :
         gfx_texture_cache_upload_size(width, height, fmt, siz, mirror_s, mirror_t);
     if (!texman_vram_space_available(uploadSize) ||
@@ -2224,9 +2520,7 @@ static bool gfx_texture_cache_lookup(int tile, struct TextureHashmapNode **n, co
         //puts("Clearing texture cache");
     }
     *node = &gfx_texture_cache.pool[gfx_texture_cache.pool_pos++];
-    if ((*node)->texture_addr == NULL) {
-        (*node)->texture_id = gfx_rapi->new_texture();
-    }
+    (*node)->texture_id = gfx_rapi->new_texture();
     /*@Note: unneeded due to sequential GE flow */
     //gfx_rapi->select_texture(tile, (*node)->texture_id);
     gfx_rapi->set_sampler_parameters(tile, false, 0, 0, G_TX_NOMASK, G_TX_NOMASK);
@@ -2235,7 +2529,7 @@ static bool gfx_texture_cache_lookup(int tile, struct TextureHashmapNode **n, co
     (*node)->masks = G_TX_NOMASK;
     (*node)->maskt = G_TX_NOMASK;
     (*node)->linear_filter = false;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     (*node)->source_key = source_key;
     (*node)->palette_addr = palette_addr;
     (*node)->palette_key = palette_key;
@@ -2285,7 +2579,7 @@ static uint32_t gfx_texture_row_bytes(uint32_t width, uint32_t siz) {
     }
 }
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 static uint32_t gfx_texture_import_max_texels(uint8_t fmt, uint8_t siz) {
     switch (fmt) {
         case G_IM_FMT_RGBA:
@@ -2451,7 +2745,7 @@ static uint32_t gfx_texture_import_height(int tile) {
     return height;
 }
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 static void gfx_validate_texture_tile_dimensions(int tile, const char* context) {
     const TextureTileState* tileState = gfx_get_texture_tile(tile);
     uint32_t width;
@@ -2763,7 +3057,90 @@ static void import_texture_ci8(int tile) {
     gfx_upload_texture(tile, (const uint8_t*)rgba16_buf, width, height, GU_PSM_5551);
 }
 
+#if defined(TARGET_PSP)
+/* Queue the conversion on the Media Engine when the result goes straight to
+ * the swizzled power-of-two upload (no padding, mirroring or resampling).
+ * Produces exactly the import_texture_* output; see gfx_psp_me_tex.h. */
+static bool gfx_import_texture_on_me(int tile) {
+    const TextureTileState* tileState = gfx_get_texture_tile(tile);
+    const uint32_t width = gfx_texture_import_width(tile);
+    const uint32_t height = gfx_texture_import_height(tile);
+    const uint8_t* palette = NULL;
+    uint32_t paletteBytes = 0;
+    unsigned int psm;
+    GfxPspTexDecode decode;
+
+    if (width == 0 || height == 0 || width > UINT16_MAX || height > UINT16_MAX ||
+        !gfx_is_power_of_two(width) || !gfx_is_power_of_two(height) ||
+        gfx_texture_axis_needs_mirror(tileState->cms, tileState->masks, tileState->uls, tileState->lrs) ||
+        gfx_texture_axis_needs_mirror(tileState->cmt, tileState->maskt, tileState->ult, tileState->lrt)) {
+        return false;
+    }
+
+    switch ((tileState->fmt << 4) | tileState->siz) {
+        case (G_IM_FMT_RGBA << 4) | G_IM_SIZ_16b:
+            decode.op = GFX_PSP_TEX_OP_RGBA16; decode.bytesPerTexel = 2; psm = GU_PSM_5551; break;
+        case (G_IM_FMT_RGBA << 4) | G_IM_SIZ_32b:
+            decode.op = GFX_PSP_TEX_OP_COPY; decode.bytesPerTexel = 4; psm = GU_PSM_8888; break;
+        case (G_IM_FMT_IA << 4) | G_IM_SIZ_4b:
+            decode.op = GFX_PSP_TEX_OP_IA4; decode.bytesPerTexel = 4; psm = GU_PSM_8888; break;
+        case (G_IM_FMT_IA << 4) | G_IM_SIZ_8b:
+            decode.op = GFX_PSP_TEX_OP_IA8; decode.bytesPerTexel = 2; psm = GU_PSM_4444; break;
+        case (G_IM_FMT_IA << 4) | G_IM_SIZ_16b:
+            decode.op = GFX_PSP_TEX_OP_IA16; decode.bytesPerTexel = 4; psm = GU_PSM_8888; break;
+        case (G_IM_FMT_I << 4) | G_IM_SIZ_4b:
+            decode.op = GFX_PSP_TEX_OP_I4; decode.bytesPerTexel = 2; psm = GU_PSM_4444; break;
+        case (G_IM_FMT_I << 4) | G_IM_SIZ_8b:
+            decode.op = GFX_PSP_TEX_OP_COPY; decode.bytesPerTexel = 1; psm = GU_PSM_T8; break;
+        case (G_IM_FMT_CI << 4) | G_IM_SIZ_4b:
+            decode.op = GFX_PSP_TEX_OP_CI4; decode.bytesPerTexel = 2; psm = GU_PSM_5551;
+            paletteBytes = 16 * sizeof(uint16_t); break;
+        case (G_IM_FMT_CI << 4) | G_IM_SIZ_8b:
+            decode.op = GFX_PSP_TEX_OP_CI8; decode.bytesPerTexel = 2; psm = GU_PSM_5551;
+            paletteBytes = 256 * sizeof(uint16_t); break;
+        default:
+            return false;
+    }
+
+    decode.src = rdp.loaded_texture[tile].addr;
+    decode.width = (uint16_t)width;
+    decode.height = (uint16_t)height;
+    decode.nibbleOffset = (uint8_t)rdp.loaded_texture[tile].source_nibble_offset;
+    decode.reserved = 0;
+    if (decode.nibbleOffset != rdp.loaded_texture[tile].source_nibble_offset) {
+        return false;
+    }
+    decode.stride = rdp.loaded_texture[tile].row_stride_bytes;
+    if (decode.stride == 0) {
+        decode.stride = gfx_psp_tex_source_row_bytes(&decode);
+    }
+    if (paletteBytes != 0) {
+        palette = gfx_validate_palette_source(tile, "import_texture_me", paletteBytes);
+        if (!palette || gfx_texture_source_swap_state(palette, paletteBytes).mode != GFX_TEXTURE_SWAP_NONE) {
+            return false;
+        }
+    }
+
+    /* Only canonical byte streams can use the shared ME decoder. */
+    if (gfx_texture_source_swap_state(decode.src, gfx_texture_source_span_size(tile)).mode != GFX_TEXTURE_SWAP_NONE) {
+        return false;
+    }
+    if (!gfx_psp_me_tex_upload(&decode, palette, paletteBytes, psm)) {
+        return false;
+    }
+#if defined(OOTDEBUG)
+    sPerformanceTextureUploadCount++;
+#endif
+    rendering_state.textures[tile]->mirror_s = false;
+    rendering_state.textures[tile]->mirror_t = false;
+    rendering_state.textures[tile]->upload_width = width;
+    rendering_state.textures[tile]->upload_height = height;
+    return true;
+}
+#endif
+
 static void import_texture(int tile) {
+    OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_TEX_IMPORT);
     const TextureTileState* tileState = gfx_get_texture_tile(tile);
     uint8_t fmt = tileState->fmt;
     uint8_t siz = tileState->siz;
@@ -2788,7 +3165,7 @@ static void import_texture(int tile) {
         return;
     }
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     gfx_validate_texture_source(tile, "import_texture");
     gfx_validate_texture_tile_dimensions(tile, "import_texture-dimensions");
 #endif
@@ -2800,6 +3177,12 @@ static void import_texture(int tile) {
         }
     }
     
+#if defined(TARGET_PSP)
+    if (gfx_import_texture_on_me(tile)) {
+        return;
+    }
+#endif
+
     //int t0 = get_time();
     if (fmt == G_IM_FMT_RGBA) {
         if (siz == G_IM_SIZ_16b) {
@@ -2842,7 +3225,7 @@ static void import_texture(int tile) {
     //printf("Time diff: %d\n", t1 - t0);
 }
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 static bool gfx_intensity_tint_texture_is_supported(int tile) {
     const TextureTileState* texture = gfx_get_texture_tile(tile);
     uint32_t width;
@@ -3235,7 +3618,11 @@ static bool gfx_prepare_flame_atlas(void) {
 
     gfx_flush();
     if (entry->textureId == 0) {
-        if (!texman_vram_space_available(GFX_FLAME_ATLAS_SIZE) || !texman_texture_slot_available()) {
+        unsigned int atlasBytes = GFX_FLAME_ATLAS_SIZE;
+#ifdef TARGET_VITA
+        atlasBytes *= 4;
+#endif
+        if (!texman_vram_space_available(atlasBytes) || !texman_texture_slot_available()) {
             gfx_texture_cache_clear();
         }
         entry->textureId = gfx_rapi->new_texture();
@@ -3292,6 +3679,16 @@ static inline float gfx_texture_shift_scale(uint8_t shift) {
     return scales[shift & 0xF];
 }
 
+// The RDP clamps at the tile boundary before masking. When a tile spans
+// several copies of one loaded image (owl feathers), the GE must repeat it.
+static inline uint8_t gfx_tile_sampler_mode(uint8_t mode, uint8_t mask, uint16_t lo, uint16_t hi) {
+    if ((mode & G_TX_CLAMP) && mask != G_TX_NOMASK &&
+        gfx_texture_tile_span(lo, hi) >= (2U << (mask + G_TEXTURE_IMAGE_FRAC))) {
+        return mode & ~G_TX_CLAMP;
+    }
+    return mode;
+}
+
 static void gfx_prepare_texture_coord_state(struct TriPipelineState* state, int coordSlot, int textureSlot,
                                             bool linear_filter) {
     const TextureTileState* tileState = gfx_get_texture_tile(textureSlot);
@@ -3320,7 +3717,7 @@ static void gfx_prepare_texture_coord_state(struct TriPipelineState* state, int 
     /* G_TX_NOMASK clamps at the tile edge; it does not fit the tile to the
      * primitive. The moon uses 128-texel UVs for a 64-texel tile, leaving the
      * rest of its quad transparent. Rescaling those UVs doubles its diameter. */
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     {
         const struct TextureHashmapNode* texture_node = rendering_state.textures[textureSlot];
         const uint32_t tile_width = gfx_texture_tile_span(tileState->uls, tileState->lrs) / 4;
@@ -3348,7 +3745,7 @@ static void gfx_prepare_texture_coord_state(struct TriPipelineState* state, int 
 #endif
 }
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 static void gfx_prepare_flame_atlas_coord_state(struct TriPipelineState* state) {
     const TextureTileState* texture0 = gfx_get_texture_tile(0);
     const TextureTileState* texture1 = gfx_get_texture_tile(1);
@@ -3395,6 +3792,7 @@ static void gfx_prepare_tri_pipeline_state(bool is_2d) {
     if (!rendering_state.tri_pipeline_dirty && rendering_state.tri_pipeline.is_2d == is_2d) {
         return;
     }
+    OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_PREPARE);
 
 #if defined(TARGET_PSP)
     if (((rdp.other_mode_h & (3U << G_MDSFT_CYCLETYPE)) <= G_CYC_2CYCLE) &&
@@ -3520,7 +3918,7 @@ static void gfx_prepare_tri_pipeline_state(bool is_2d) {
     struct RGBA* textureBlendColor = &textureTintPrimColor;
     bool textureTintColorsCorrected = false;
     bool twoTextureUncompensatedAlpha = false;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     twoTextureUncompensatedAlpha =
         rdp.combine_two_texture_blend && rdp.combine_two_texture_alpha_blend &&
         gfx_two_intensity_tint_textures_are_supported();
@@ -3587,16 +3985,18 @@ static void gfx_prepare_tri_pipeline_state(bool is_2d) {
                 import_texture(i);
                 rdp.textures_changed[i] = false;
             }
+            const uint8_t cms = gfx_tile_sampler_mode(tileState->cms, tileState->masks, tileState->uls, tileState->lrs);
+            const uint8_t cmt = gfx_tile_sampler_mode(tileState->cmt, tileState->maskt, tileState->ult, tileState->lrt);
             if (backend_state_dirty ||
                 linear_filter != rendering_state.textures[i]->linear_filter ||
-                tileState->cms != rendering_state.textures[i]->cms ||
-                tileState->cmt != rendering_state.textures[i]->cmt ||
+                cms != rendering_state.textures[i]->cms ||
+                cmt != rendering_state.textures[i]->cmt ||
                 tileState->masks != rendering_state.textures[i]->masks ||
                 tileState->maskt != rendering_state.textures[i]->maskt) {
                 gfx_flush();
                 rendering_state.textures[i]->linear_filter = linear_filter;
-                rendering_state.textures[i]->cms = tileState->cms;
-                rendering_state.textures[i]->cmt = tileState->cmt;
+                rendering_state.textures[i]->cms = cms;
+                rendering_state.textures[i]->cmt = cmt;
                 rendering_state.textures[i]->masks = tileState->masks;
                 rendering_state.textures[i]->maskt = tileState->maskt;
             }
@@ -3604,7 +4004,7 @@ static void gfx_prepare_tri_pipeline_state(bool is_2d) {
              * Allocation metadata cannot prove that a unit still has these
              * settings, and the two RDP tiles may share one allocation. The
              * backend suppresses redundant GE filter/wrap commands itself. */
-            gfx_rapi->set_sampler_parameters(i, linear_filter, tileState->cms, tileState->cmt,
+            gfx_rapi->set_sampler_parameters(i, linear_filter, cms, cmt,
                                              tileState->masks, tileState->maskt);
         }
     }
@@ -3679,6 +4079,12 @@ static void gfx_prepare_tri_pipeline_state(bool is_2d) {
     state->texture_tint_env_color = textureTintEnvColor;
     gfx_prepare_color_multipliers(state);
     state->alpha_mul_env &= !material_texture;
+#if OOT_PSP_ME_RENDER
+    state->simpleShade = comb->vertex_color_source[0] == CC_SHADE &&
+        (!state->use_alpha || comb->vertex_color_source[1] == CC_SHADE) &&
+        !state->texture_tint_colors_corrected && !state->color_mul_env && !state->color_mul_prim &&
+        !state->alpha_mul_env && !state->two_texture_blend;
+#endif
     for (int i = 0; i < 2; i++) {
         state->tex_u_scale[i] = 0.0f;
         state->tex_v_scale[i] = 0.0f;
@@ -3796,8 +4202,34 @@ static uint32_t gfx_capture_lighting(void) {
     return 0;
 }
 
+static void calculate_normal_dir_scalar(const Light_t *light, float coeffs[3]) {
+    float light_dir[3] = {
+        light->dir[0] / 127.0f,
+        light->dir[1] / 127.0f,
+        light->dir[2] / 127.0f
+    };
+    const float (*matrix)[4] = rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1];
+    float dot;
+
+    coeffs[0] = light_dir[0] * matrix[0][0] + light_dir[1] * matrix[0][1] + light_dir[2] * matrix[0][2];
+    coeffs[1] = light_dir[0] * matrix[1][0] + light_dir[1] * matrix[1][1] + light_dir[2] * matrix[1][2];
+    coeffs[2] = light_dir[0] * matrix[2][0] + light_dir[1] * matrix[2][1] + light_dir[2] * matrix[2][2];
+
+    dot = coeffs[0] * coeffs[0] + coeffs[1] * coeffs[1] + coeffs[2] * coeffs[2];
+    if (dot > 0.00001f) {
+        const float scale = 1.0f / sqrtf(dot);
+        coeffs[0] *= scale;
+        coeffs[1] *= scale;
+        coeffs[2] *= scale;
+    }
+}
+
 static void calculate_normal_dir(const Light_t *light, float coeffs[3]) {
 #if defined(TARGET_PSP)
+    if (OotPspMeRender_OnMe()) {
+        calculate_normal_dir_scalar(light, coeffs);
+        return;
+    }
     const float (*matrix)[4] = rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1];
     const int32_t dirX = light->dir[0];
     const int32_t dirY = light->dir[1];
@@ -3861,29 +4293,40 @@ static void calculate_normal_dir(const Light_t *light, float coeffs[3]) {
             : "memory");
     }
 #else
-    float light_dir[3] = {
-        light->dir[0] / 127.0f,
-        light->dir[1] / 127.0f,
-        light->dir[2] / 127.0f
-    };
-    const float (*matrix)[4] = rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1];
-    float dot;
-
-    coeffs[0] = light_dir[0] * matrix[0][0] + light_dir[1] * matrix[0][1] + light_dir[2] * matrix[0][2];
-    coeffs[1] = light_dir[0] * matrix[1][0] + light_dir[1] * matrix[1][1] + light_dir[2] * matrix[1][2];
-    coeffs[2] = light_dir[0] * matrix[2][0] + light_dir[1] * matrix[2][1] + light_dir[2] * matrix[2][2];
-
-    dot = coeffs[0] * coeffs[0] + coeffs[1] * coeffs[1] + coeffs[2] * coeffs[2];
-    if (dot > 0.00001f) {
-        const float scale = 1.0f / sqrtf(dot);
-        coeffs[0] *= scale;
-        coeffs[1] *= scale;
-        coeffs[2] *= scale;
-    }
+    calculate_normal_dir_scalar(light, coeffs);
 #endif
 }
 
 static void gfx_matrix_mul(float res[4][4], const float a[4][4], const float b[4][4]) {
+#if defined(TARGET_VITA)
+    /* res can alias either operand. Read all of b before writing row zero. */
+    const float32x4_t b0 = vld1q_f32(b[0]), b1 = vld1q_f32(b[1]), b2 = vld1q_f32(b[2]), b3 = vld1q_f32(b[3]);
+    for (int row = 0; row < 4; row++) {
+        float32x4_t r = vld1q_f32(a[row]);
+        float32x4_t v = vmulq_lane_f32(b0, vget_low_f32(r), 0);
+        v = vmlaq_lane_f32(v, b1, vget_low_f32(r), 1);
+        v = vmlaq_lane_f32(v, b2, vget_high_f32(r), 0);
+        v = vmlaq_lane_f32(v, b3, vget_high_f32(r), 1);
+        vst1q_f32(res[row], v);
+    }
+#else
+#if defined(TARGET_PSP)
+    if (OotPspMeRender_OnMe()) {
+#else
+    {
+#endif
+        float out[4][4];
+
+        for (int row = 0; row < 4; row++) {
+            for (int col = 0; col < 4; col++) {
+                out[row][col] = a[row][0] * b[0][col] + a[row][1] * b[1][col] + a[row][2] * b[2][col] +
+                                a[row][3] * b[3][col];
+            }
+        }
+        memcpy(res, out, sizeof(out));
+        return;
+    }
+#if defined(TARGET_PSP)
     __asm__ volatile(
         "lv.q C000, 0(%[b])\n"
         "lv.q C010, 16(%[b])\n"
@@ -3928,6 +4371,8 @@ static void gfx_matrix_mul(float res[4][4], const float a[4][4], const float b[4
         :
         : [res] "r"(res), [a] "r"(a), [b] "r"(b)
         : "memory");
+#endif
+#endif
 }
 
 static inline void gfx_transform_vec4(float out[4], const float matrix[4][4], const float in[4]) {
@@ -3946,27 +4391,55 @@ static inline void gfx_upload_projection_matrix(const float matrix[4][4]) {
         return;
     }
 
-    sceGuSetMatrix(GU_PROJECTION, (const ScePspFMatrix4*)matrix);
+    float geProjection[4][4] __attribute__((aligned(16)));
+    memcpy(geProjection, matrix, sizeof(geProjection));
+    /* Evaluate reversed depth directly: D = (W - Z) / (2 W). The normal
+     * viewport expression subtracts nearly equal float24 values at distance,
+     * letting road and terrain tessellations disagree by several depth units.
+     * Form the small depth coefficients before GE command truncation. */
+    for (size_t row = 0; row < 4; row++) {
+        geProjection[row][2] = (matrix[row][3] - matrix[row][2]) * 0.5f;
+        for (size_t col = 0; col < 4; col++) {
+            uint32_t bits;
+            memcpy(&bits, &geProjection[row][col], sizeof(bits));
+            bits &= 0xFFFFFF00U; /* sceGuSetMatrix sends float bits >> 8. */
+            memcpy(&geProjection[row][col], &bits, sizeof(bits));
+        }
+    }
+    sceGuSetMatrix(GU_PROJECTION, (const ScePspFMatrix4*)geProjection);
     memcpy(sUploadedProjection, matrix, sizeof(sUploadedProjection));
+    memcpy(sClipProjection, geProjection, sizeof(sClipProjection));
+    /* CPU clipping and fog keep their N64 -W..W depth convention. Decode it
+     * from the encoded GE operands, including the effective HUD adjustment. */
+    for (size_t row = 0; row < 4; row++) {
+        sClipProjection[row][2] = geProjection[row][3] - 2.0f * geProjection[row][2];
+    }
     sUploadedProjectionValid = true;
 }
 
 static bool gfx_hud_anchor_enabled(void);
 
+static inline bool gfx_should_adjust_projection(void) {
+    // Stretch keeps the original world projection but preserves anchored HUD proportions.
+    return sHudViewportFullscreen && (!sStretchWorld || gfx_hud_anchor_enabled());
+}
+
 static inline __attribute__((always_inline)) void gfx_apply_projection_matrix(void) {
     float projection[4][4];
+    float anchorOffset = 0.0f;
 
-    if (!gfx_hud_anchor_enabled() || !sHudViewportFullscreen) {
+    if (!gfx_should_adjust_projection()) {
         gfx_upload_projection_matrix(rsp.P_matrix);
         return;
     }
 
     memcpy(projection, rsp.P_matrix, sizeof(projection));
-    {
-        for (size_t i = 0; i < 4; i++) {
-            projection[i][0] = (projection[i][0] * sNdcAspectScale) +
-                               (projection[i][3] * sHudAnchorOffsetNdc);
-        }
+    if (gfx_hud_anchor_enabled()) {
+        anchorOffset = sHudAnchorOffsetNdc;
+    }
+    for (size_t i = 0; i < 4; i++) {
+        projection[i][0] = (projection[i][0] * sNdcAspectScale) +
+                           (projection[i][3] * anchorOffset);
     }
 
     gfx_upload_projection_matrix(projection);
@@ -3984,15 +4457,7 @@ static void gfx_apply_modelview_matrix(void) {
     rsp.lights_changed = true;
 }
 
-static GFX_DL_HANDLER void gfx_sp_matrix(uint8_t parameters, const int32_t *addr) {
-    float matrix[4][4] __attribute__((aligned(16)));
-#if defined(TARGET_PSP)
-    /* Command operands are resolved to native PSP addresses by seg_addr(). */
-    if (addr == NULL) {
-        gfx_log_bad_data_source("matrix", addr, sizeof(Mtx));
-        return;
-    }
-#endif
+static inline void gfx_read_matrix(const int32_t* addr, float matrix[4][4]) {
 #ifndef GBI_FLOATS
     // Original GBI where fixed point matrices are used
     for (int i = 0; i < 4; i++) {
@@ -4005,12 +4470,63 @@ static GFX_DL_HANDLER void gfx_sp_matrix(uint8_t parameters, const int32_t *addr
     }
 #else
     // For a modified GBI where fixed point values are replaced with floats
-    memcpy(matrix, addr, sizeof(matrix));
+    memcpy(matrix, addr, 16 * sizeof(float));
 #endif
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     OotPspFrameInterpolation_Resolve(addr, matrix);
 #endif
+}
+
+#if OOT_PSP_ME_RENDER
+/* Pull each side plane back through the limb matrix. A sphere of radius r
+ * is outside when the signed distance is below -r times the normal length.
+ * Test the actual interpolated pose and projection on every pass. */
+static GFX_DL_HANDLER bool gfx_flex_outside(unsigned count, uint32_t params) {
+    unsigned extended = (params >> 16) & 255;
+    float baseRadius = ((params >> 8) & 255) * 128;
+    float extraRadius = (params >> 24) * 128;
+    const int32_t* matrices = rsp.segments[13];
+    const float (*p)[4] = sClipProjection;
+    unsigned planes = 15;
+
+    if (!count || !baseRadius || extended > count || (extended && !extraRadius) ||
+        !gfx_native_range_contains((uintptr_t)matrices, count * sizeof(Mtx))) return false;
+    for (unsigned limb = 0; limb < count; limb++) {
+        float m[4][4] __attribute__((aligned(16)));
+        float radius = limb + 1 == extended ? extraRadius : baseRadius;
+        gfx_read_matrix(matrices + limb * 16, m);
+        if (m[0][3] != 0 || m[1][3] != 0 || m[2][3] != 0 || m[3][3] != 1) return false;
+        for (unsigned i = 0; i < 4; i++) {
+            if (!(planes & (1u << i))) continue;
+            unsigned col = i >> 1;
+            float sign = (i & 1) ? -1.0f : 1.0f;
+            float x = p[0][3] + sign * p[0][col];
+            float y = p[1][3] + sign * p[1][col];
+            float z = p[2][3] + sign * p[2][col];
+            float w = p[3][3] + sign * p[3][col];
+            float d = m[3][0]*x + m[3][1]*y + m[3][2]*z + w + 1.0f;
+            float a = m[0][0]*x + m[0][1]*y + m[0][2]*z;
+            float b = m[1][0]*x + m[1][1]*y + m[1][2]*z;
+            float c = m[2][0]*x + m[2][1]*y + m[2][2]*z;
+            if (!(d < 0 && d*d > radius*radius*(a*a + b*b + c*c))) planes &= ~(1u << i);
+        }
+        if (!planes) return false;
+    }
+    return true;
+}
+#endif
+
+static GFX_DL_HANDLER void gfx_sp_matrix(uint8_t parameters, const int32_t *addr) {
+    float matrix[4][4] __attribute__((aligned(16)));
+#if GFX_PSP_GE
+    /* Command operands are resolved to native PSP addresses by seg_addr(). */
+    if (addr == NULL) {
+        gfx_log_bad_data_source("matrix", addr, sizeof(Mtx));
+        return;
+    }
+#endif
+    gfx_read_matrix(addr, matrix);
     if (parameters & G_MTX_PROJECTION) {
         /*
          * Pending vertices still use the projection currently installed in the
@@ -4070,12 +4586,9 @@ static bool gfx_hud_anchor_enabled(void) {
 }
 
 static inline float gfx_transform_clip_x(float x, float w) {
-    /* Match gfx_apply_projection_matrix exactly. World and sub-viewport
-     * geometry use the original projection on GU; only anchored fullscreen
-     * HUD geometry receives the aspect/anchor adjustment. A wider CPU clip
-     * volume leaves crossing road overlays to the GE's coarse clipping. */
-    if (gfx_hud_anchor_enabled() && sHudViewportFullscreen) {
-        return x * sNdcAspectScale + sHudAnchorOffsetNdc * w;
+    if (gfx_should_adjust_projection()) {
+        const float anchorOffset = gfx_hud_anchor_enabled() ? sHudAnchorOffsetNdc * w : 0.0f;
+        return x * sNdcAspectScale + anchorOffset;
     }
     return x;
 }
@@ -4085,6 +4598,9 @@ static void gfx_update_screen_metrics(void) {
     const float height = gfx_current_dimensions.height != 0 ? (float)gfx_current_dimensions.height : 1.0f;
     float margin = (width - (height * (4.0f / 3.0f))) * 0.5f;
 
+#if GFX_PSP_GE
+    sStretchWorld = OotPspVideo_IsStretchActive();
+#endif
     gfx_current_dimensions.aspect_ratio = width / height;
     sNdcAspectScale = width != 0.0f ? (height * (4.0f / 3.0f)) / width : 1.0f;
 
@@ -4117,7 +4633,7 @@ struct ShaderProgram {
 #ifndef OOT_PSP_NATIVE_MESH_ENTRIES
 #define OOT_PSP_NATIVE_MESH_ENTRIES 8
 #endif
-#if defined(TARGET_PSP) && defined(F3DEX_GBI_2) && OOT_PSP_NATIVE_MESH_ENTRIES > 0
+#if GFX_PSP_GE && defined(F3DEX_GBI_2) && OOT_PSP_NATIVE_MESH_ENTRIES > 0
 static void gfx_native_forget(uint64_t mask);
 static void gfx_native_materialize(uint64_t mask);
 #else
@@ -4146,15 +4662,61 @@ static bool gfx_lift_floor_decal(struct LoadedVertex* v, const float projection[
     return true;
 }
 
+#if OOT_PSP_ME_RENDER
+/* Affine models in the normal lit, fogged world path have a constant model W.
+ * Keep the model/clip sums in the same order as the general transformation. */
+static GFX_DL_HANDLER void gfx_me_world_vertices(struct LoadedVertex* restrict d, const Vtx* src,
+                                                unsigned count, const struct GfxVfpuTransformState* state,
+                                                uint32_t lighting) {
+    const float (*m)[4] = state->model;
+    const float (*p)[4] = state->projection;
+    const uint32_t scaleS = rsp.texture_scaling_factor.s;
+    const uint32_t scaleT = rsp.texture_scaling_factor.t;
+    for (; count; --count, ++d, ++src) {
+        const Vtx_t* v = &src->v;
+        float x = v->ob[0], y = v->ob[1], z = v->ob[2];
+        float ax = x*m[0][0] + y*m[1][0] + z*m[2][0] + m[3][0];
+        float ay = x*m[0][1] + y*m[1][1] + z*m[2][1] + m[3][1];
+        float az = x*m[0][2] + y*m[1][2] + z*m[2][2] + m[3][2];
+        float cx = ax*p[0][0] + ay*p[1][0] + az*p[2][0] + p[3][0];
+        float cy = ax*p[0][1] + ay*p[1][1] + az*p[2][1] + p[3][1];
+        float cz = ax*p[0][2] + ay*p[1][2] + az*p[2][2] + p[3][2];
+        float cw = ax*p[0][3] + ay*p[1][3] + az*p[2][3] + p[3][3];
+        float fog = cw > 0 ? cz / cw * state->fog_mul + state->fog_offset : 0;
+        d->x = ax;
+        d->y = ay;
+        d->z = az;
+        d->w = cw;
+        d->_x = cx;
+        d->_y = cy;
+        d->_z = cz;
+        d->_w = cw;
+        d->u = (int16_t)((v->tc[0] * scaleS) >> 16);
+        d->v = (int16_t)((v->tc[1] * scaleT) >> 16);
+        d->color = (struct RGBA){255, 255, 255, v->cn[3]};
+        d->fog_alpha = (uint8_t)(int32_t)(fog < 0 ? 0 : fog > 255 ? 255 : fog);
+        d->decal_lifted = 0;
+        d->clip_rej = (cx < -cw ? X_POS : 0) | (cx > cw ? X_NEG : 0) |
+                      (cy < -cw ? Y_POS : 0) | (cy > cw ? Y_NEG : 0) |
+                      (cz < -cw ? Z_POS : 0) | (cz > cw ? Z_NEG : 0);
+        const float nx = (int8_t)v->cn[0], ny = (int8_t)v->cn[1], nz = (int8_t)v->cn[2];
+        for (int i = 0; i < 3; i++) {
+            d->normal[i] = nx*m[0][i] + ny*m[1][i] + nz*m[2][i];
+        }
+        d->lighting = lighting;
+    }
+}
+#endif
+
 static bool gfx_sp_vertex(size_t n_vertices, size_t dest_index, const Vtx *vertices) {
-#if !defined(TARGET_PSP)
+#if !GFX_PSP_GE
     float temp_vec[4] __attribute__((aligned(16)));
     float model_vec[4] __attribute__((aligned(16)));
     float proj_vec[4] __attribute__((aligned(16)));
 #endif
     const uint32_t geometryMode = rsp.geometry_mode;
     uint32_t lighting = 0;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     if (n_vertices == 0) {
         return true;
     }
@@ -4177,14 +4739,47 @@ static bool gfx_sp_vertex(size_t n_vertices, size_t dest_index, const Vtx *verti
     {
         const struct GfxVfpuTransformState transformState = {
             rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1],
-            rsp.P_matrix,
+            sClipProjection,
             rsp.fog_mul * sFogProjection.scale,
             rsp.fog_offset + rsp.fog_mul * sFogProjection.offset,
             (geometryMode & G_FOG) != 0,
             (geometryMode & G_LIGHTING) != 0,
         };
 
-        gfx_transform_vertices_vfpu(&rsp.loaded_vertices[dest_index], vertices, n_vertices, &transformState);
+#if OOT_PSP_ME_RENDER
+        /* Let the scalar path finish each vertex while it is still hot. */
+        if (OotPspMeRender_OnMe() && !(geometryMode & G_TEXTURE_GEN) &&
+            (rdp.other_mode_l & ZMODE_DEC) != ZMODE_DEC) {
+            const float (*m)[4] = transformState.model;
+            if (transformState.lighting_enabled && transformState.fog_enabled &&
+                m[0][3] == 0 && m[1][3] == 0 && m[2][3] == 0 && m[3][3] == 1) {
+                gfx_me_world_vertices(&rsp.loaded_vertices[dest_index], vertices, n_vertices, &transformState, lighting);
+                return true;
+            }
+            const uint32_t scaleS = rsp.texture_scaling_factor.s;
+            const uint32_t scaleT = rsp.texture_scaling_factor.t;
+            for (size_t i = 0; i < n_vertices; ++i) {
+                struct LoadedVertex* d = &rsp.loaded_vertices[dest_index + i];
+                const Vtx_t* v = &vertices[i].v;
+                gfx_transform_vertices_scalar(d, &vertices[i], 1, &transformState);
+                d->lighting = lighting;
+                d->decal_lifted = 0;
+                d->w = d->_w;
+                d->u = (int16_t)((v->tc[0] * scaleS) >> 16);
+                d->v = (int16_t)((v->tc[1] * scaleT) >> 16);
+                if (geometryMode & G_LIGHTING) {
+                    d->color.r = d->color.g = d->color.b = 255;
+                } else {
+                    memcpy(&d->color, v->cn, sizeof(d->color));
+                }
+                d->clip_rej = (d->_x < -d->_w ? X_POS : 0) | (d->_x > d->_w ? X_NEG : 0) |
+                              (d->_y < -d->_w ? Y_POS : 0) | (d->_y > d->_w ? Y_NEG : 0) |
+                              (d->_z < -d->_w ? Z_POS : 0) | (d->_z > d->_w ? Z_NEG : 0);
+            }
+            return true;
+        }
+#endif
+        gfx_transform_vertices(&rsp.loaded_vertices[dest_index], vertices, n_vertices, &transformState);
     }
 #endif
     if ((geometryMode & G_LIGHTING) && (geometryMode & G_TEXTURE_GEN) && rsp.lights_changed) {
@@ -4196,6 +4791,9 @@ static bool gfx_sp_vertex(size_t n_vertices, size_t dest_index, const Vtx *verti
         rsp.lights_changed = false;
     }
 
+#ifdef TARGET_PSP
+    const uint8_t* effectAlpha = OotTexture_GetVertexAlpha(vertices, n_vertices);
+#endif
     for (size_t i = 0; i < n_vertices; i++, dest_index++) {
         const Vtx_t *v = &vertices[i].v;
         const Vtx_tn *vn = &vertices[i].n;
@@ -4203,13 +4801,14 @@ static bool gfx_sp_vertex(size_t n_vertices, size_t dest_index, const Vtx *verti
         d->lighting = lighting;
         d->decal_lifted = 0;
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
         if ((rdp.other_mode_l & ZMODE_DEC) == ZMODE_DEC &&
             (geometryMode & G_LIGHTING) && !(geometryMode & G_TEXTURE_GEN)) {
-            d->decal_lifted = gfx_lift_floor_decal(d, rsp.P_matrix);
+            d->decal_lifted = gfx_lift_floor_decal(d, sClipProjection);
         }
         float w = d->_w;
-        float x = gfx_transform_clip_x(d->_x, w);
+        /* sClipProjection already contains the effective aspect/anchor adjustment. */
+        float x = d->_x;
         const float y = d->_y;
         const float z = d->_z;
 #else
@@ -4267,7 +4866,7 @@ static bool gfx_sp_vertex(size_t n_vertices, size_t dest_index, const Vtx *verti
         if (z > w) clipRej |= Z_NEG;
         d->clip_rej = clipRej;
 
-#if !defined(TARGET_PSP)
+#if !GFX_PSP_GE
         d->x = model_vec[0];
         d->y = model_vec[1];
         d->z = model_vec[2];
@@ -4279,12 +4878,43 @@ static bool gfx_sp_vertex(size_t n_vertices, size_t dest_index, const Vtx *verti
         d->_z = z;
         d->_w = w;
 
-#if !defined(TARGET_PSP)
+#if !GFX_PSP_GE
+#ifdef TARGET_PSP
+        d->color.a = effectAlpha ? effectAlpha[i] : v->cn[3];
+#else
         d->color.a = v->cn[3];
+#endif
 #endif
     }
 
     return true;
+}
+
+#if defined(TARGET_PSP)
+/* A full N64 viewport can still be a centered JPEG room or a pillarboxed
+ * image. Only let the GE handle overhangs at the physical display edges. */
+static inline bool gfx_can_use_guard_band(const struct XYWidthHeight* viewport,
+                                          const struct XYWidthHeight* scissor) {
+    /* Depthless skybox tiles share edges. Mixing clipped and unclipped
+     * triangles can make the GE round those edges to different pixels. */
+    return (rsp.geometry_mode & G_ZBUFFER) && sFullDisplay && viewport->x == 0 && viewport->y == 0 &&
+           viewport->width == gfx_current_dimensions.width && viewport->height == gfx_current_dimensions.height &&
+           scissor->x == 0 && scissor->y == 0 && scissor->width == viewport->width &&
+           scissor->height == viewport->height && sClipProjection[2][3] != 0.0f;
+}
+#endif
+
+static bool gfx_sp_branch_less_w(uint32_t vertexOffset, int32_t threshold) {
+    uint32_t index = vertexOffset / 2;
+
+    if ((vertexOffset & 1) || index >= MAX_VERTICES) {
+        return false;
+    }
+
+    /* MM's F3DZEX2 tests the signed integer part of clip W, despite the
+     * G_BRANCH_Z opcode name. At equality the next LOD test must run. */
+    gfx_native_materialize(UINT64_C(1) << index);
+    return rsp.loaded_vertices[index]._w < threshold;
 }
 
 static bool gfx_sp_cull_display_list(uint32_t firstVertex, uint32_t lastVertex) {
@@ -4307,7 +4937,7 @@ static bool gfx_sp_cull_display_list(uint32_t firstVertex, uint32_t lastVertex) 
     return commonClipPlanes != 0;
 }
 
-#if defined(TARGET_PSP) && defined(F3DEX_GBI_2)
+#if GFX_PSP_GE && defined(F3DEX_GBI_2)
 static __attribute__((noinline, no_instrument_function)) void *seg_addr(uintptr_t w1);
 
 static bool gfx_decode_vertex_cmd_f3dex2(uint32_t w0, uint32_t* n, uint32_t* destIndex) {
@@ -4338,7 +4968,7 @@ static GFX_DL_HANDLER bool gfx_sp_vertex_f3dex2(uint32_t w0, uintptr_t rawAddr) 
 }
 #endif
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 static inline __attribute__((always_inline)) float gfx_triangle_cross_homogeneous_vfpu(
     const struct LoadedVertex* v1, const struct LoadedVertex* v2, const struct LoadedVertex* v3) {
     union {
@@ -4346,6 +4976,20 @@ static inline __attribute__((always_inline)) float gfx_triangle_cross_homogeneou
         float value;
     } cross;
 
+#if defined(TARGET_PSP)
+    if (OotPspMeRender_OnMe()) {
+#else
+    {
+#endif
+        const float ax = v1->_x * v2->_w - v2->_x * v1->_w;
+        const float ay = v1->_y * v2->_w - v2->_y * v1->_w;
+        const float bx = v3->_x * v2->_w - v2->_x * v3->_w;
+        const float by = v3->_y * v2->_w - v2->_y * v3->_w;
+
+        return ax * by - ay * bx;
+    }
+
+#if defined(TARGET_PSP)
     /* Each source vector is (_x, _y, _z, _w).  Compute the 2D determinant
      * after homogeneous projection without scalar divides. */
     __asm__ volatile(
@@ -4368,6 +5012,7 @@ static inline __attribute__((always_inline)) float gfx_triangle_cross_homogeneou
         : "memory");
 
     return cross.value;
+#endif
 }
 #endif
 
@@ -4626,7 +5271,7 @@ static GFX_DL_HANDLER void gfx_emit_general_vertices(struct LoadedVertex* const*
 static void gfx_sp_triangles(uint32_t packed0, uint32_t packed1, uint8_t triangleCount) {
     /* Most model geometry uses G_TRI2. Keep both triangles in one handler invocation so the PSP pays the large
      * clip/material setup prologue once per command while retaining independent culling and clipping. */
-#if defined(TARGET_PSP) && defined(OOTDEBUG)
+#if GFX_PSP_GE && defined(OOTDEBUG)
     sPerformanceInputTriangleCount += triangleCount;
 #endif
     for (uint8_t triangle = 0; triangle < triangleCount; triangle++) {
@@ -4646,13 +5291,22 @@ static void gfx_sp_triangles(uint32_t packed0, uint32_t packed1, uint8_t triangl
             // The whole triangle lies outside the visible area
             continue;
         }
-        const uint32_t cull_mode = rsp.geometry_mode & G_CULL_BOTH;
+        bool needsClip = (clip_flags & CLIP_TEST_FLAGS) != 0;
 #if defined(TARGET_PSP)
+        if (needsClip && !(clip_flags & (Z_POS | Z_NEG)) && gfx_can_use_guard_band(&rdp.viewport, &rdp.scissor) &&
+            fabsf(v1->_x) <= 2 * v1->_w && fabsf(v1->_y) <= 2 * v1->_w &&
+            fabsf(v2->_x) <= 2 * v2->_w && fabsf(v2->_y) <= 2 * v2->_w &&
+            fabsf(v3->_x) <= 2 * v3->_w && fabsf(v3->_y) <= 2 * v3->_w) {
+            needsClip = false;
+        }
+#endif
+        const uint32_t cull_mode = rsp.geometry_mode & G_CULL_BOTH;
+#if GFX_PSP_GE
         if (cull_mode != 0) {
             float cross;
 
-            if (clip_flags == 0) {
-                /* Fully visible vertices have positive W, so the homogeneous
+            if (!needsClip) {
+                /* Vertices inside the depth range have nonnegative W. The homogeneous
                  * winding test avoids three divides on the common path.  The VFPU
                  * evaluates both projected edge vectors in parallel. */
                 cross = gfx_triangle_cross_homogeneous_vfpu(v1, v2, v3);
@@ -4715,8 +5369,11 @@ static void gfx_sp_triangles(uint32_t packed0, uint32_t packed1, uint8_t triangl
     struct LoadedVertex **clipped_vertices = v_arr;
     size_t clipped_vertices_num = 3;
     /* A triangle clipped against six planes can become a nine-vertex polygon. */
-    if (clip_flags & CLIP_TEST_FLAGS) {
-        gfx_clip_single_vert(sClippedVertices, &clipped_vertices_num, v_arr, clip_flags);
+    if (needsClip) {
+        {
+            OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_CLIP);
+            gfx_clip_single_vert(sClippedVertices, &clipped_vertices_num, v_arr, clip_flags);
+        }
 
         if (!clipped_vertices_num) {
             /* No idea if this is possible */
@@ -4754,12 +5411,12 @@ static void gfx_sp_triangles(uint32_t packed0, uint32_t packed1, uint8_t triangl
         continue;
     }
 
-#if defined(TARGET_PSP) && defined(OOTDEBUG)
+#if GFX_PSP_GE && defined(OOTDEBUG)
     sPerformanceOutputTriangleCount += new_tri_count;
 #endif
 
-#if defined(TARGET_PSP)
-    if ((buf_num_vert + clipped_vertices_num) > (sizeof(buf_vbo) / sizeof(buf_vbo[0]))) {
+#if GFX_PSP_GE
+    if ((buf_num_vert + clipped_vertices_num) > GFX_BATCH_VERTEX_CAPACITY) {
         gfx_flush();
     }
 #endif
@@ -4774,13 +5431,32 @@ static void gfx_sp_triangles(uint32_t packed0, uint32_t packed1, uint8_t triangl
         sBatchDepthBias = bias;
     }
 
-    if (gfx_emit_simple_vertices(clipped_vertices, clipped_vertices_num, state)) {
-        buf_vbo_num_tris += new_tri_count;
-        if (buf_vbo_num_tris >= MAX_BUFFERED) gfx_flush();
-        continue;
+#if GFX_PSP_GE
+    /* Every flush for this polygon has happened above; open the arena batch
+     * the emitters write into. */
+    if (buf_num_vert == 0) {
+        buf_vbo = gfx_scegu_reserve_batch_vertices(sizeof(psp_fast_t) * GFX_BATCH_VERTEX_CAPACITY);
     }
-
-    gfx_emit_general_vertices(clipped_vertices, clipped_vertices_num, state);
+#endif
+    {
+        OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_EMIT);
+#if OOT_PSP_ME_RENDER
+        if (state->simpleShade && clipped_vertices == v_arr && state->use_texture &&
+            (!state->use_fog || (!sBatchHasVisibleFog && !(v1->fog_alpha | v2->fog_alpha | v3->fog_alpha)))) {
+            psp_fast_t* out = &buf_vbo[buf_num_vert];
+            for (unsigned i = 0; i < 3; i++) {
+                gfx_emit_simple_base_vertex(&out[i], v_arr[i], true, state->tex_u_scale[0], state->tex_v_scale[0],
+                                            state->tex_u_bias[0], state->tex_v_bias[0]);
+            }
+            buf_num_vert += 3;
+            buf_vbo_len += 3 * sizeof(*out);
+        } else if (!state->simpleShade || !gfx_emit_simple_vertices(clipped_vertices, clipped_vertices_num, state)) {
+#else
+        if (!gfx_emit_simple_vertices(clipped_vertices, clipped_vertices_num, state)) {
+#endif
+            gfx_emit_general_vertices(clipped_vertices, clipped_vertices_num, state);
+        }
+    }
     buf_vbo_num_tris += new_tri_count;
     if (buf_vbo_num_tris >= MAX_BUFFERED) {
         gfx_flush();
@@ -4791,7 +5467,7 @@ static void gfx_sp_triangles(uint32_t packed0, uint32_t packed1, uint8_t triangl
 #undef GFX_TRI_INDEX_DIVISOR
 
 /* This will be going away possibly, it all depends on how we end up treating hw sprites */
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 static inline void gfx_normalize_2d_repeat_axis(short* first, short* second, uint8_t cm, uint8_t mask,
                                                 uint16_t period, bool repeatNomask) {
     int32_t minimum;
@@ -4846,7 +5522,7 @@ static void gfx_sp_tri1_2d(uint8_t vtx1_idx, uint8_t vtx2_idx, UNUSED uint8_t vt
     const bool use_texture = state->use_texture;
     const int texture_tile = state->two_texture_blend ? 0 : (comb->active_texture >= 0 ? comb->active_texture : 0);
     const TextureTileState* tileState = gfx_get_texture_tile(texture_tile);
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     const bool twoTextureBlend =
         state->two_texture_blend && rendering_state.textures[0] != NULL && rendering_state.textures[1] != NULL;
     const bool twoTextureMultiply = twoTextureBlend && state->two_texture_multiply;
@@ -4871,7 +5547,7 @@ static void gfx_sp_tri1_2d(uint8_t vtx1_idx, uint8_t vtx2_idx, UNUSED uint8_t vt
         if (use_texture) {
             int32_t u = ((v_arr[i]->u * gfx_texture_shift_scale(tileState->shifts)) - tileState->uls * 8) / 32;
             int32_t v = ((v_arr[i]->v * gfx_texture_shift_scale(tileState->shiftt)) - tileState->ult * 8) / 32;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
             const int active_texture = comb->active_texture;
             const struct TextureHashmapNode *texture_node =
                 active_texture >= 0 ? rendering_state.textures[active_texture] : NULL;
@@ -4934,7 +5610,7 @@ static void gfx_sp_tri1_2d(uint8_t vtx1_idx, uint8_t vtx2_idx, UNUSED uint8_t vt
         tri_num_vert++;
     }
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     if (twoTextureBlend && use_texture && rendering_state.textures[texture_tile] != NULL) {
         const uint8_t physicalMasks =
             gfx_2d_physical_repeat_mask(tileState->cms, tileState->masks, true);
@@ -4961,7 +5637,7 @@ static void gfx_sp_tri1_2d(uint8_t vtx1_idx, uint8_t vtx2_idx, UNUSED uint8_t vt
     }
 #endif
     gfx_scegu_draw_triangles_2d((float*)&tri_buf[0],0,1);
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     if (twoTextureBlend) {
         const TextureTileState* tile1State = gfx_get_texture_tile(1);
         const float shiftScaleS = gfx_texture_shift_scale(tile1State->shifts);
@@ -5023,7 +5699,7 @@ static void gfx_sp_geometry_mode(uint32_t clear, uint32_t set) {
 }
 
 static void gfx_calc_and_set_viewport(const Vp_t *viewport) {
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     /* Command operands are resolved to native PSP addresses by seg_addr(). */
     if (viewport == NULL) {
         gfx_log_bad_data_source("viewport", viewport, sizeof(Vp_t));
@@ -5082,7 +5758,7 @@ static void gfx_sp_movemem(uint8_t index, uint8_t offset, const void* data) {
         case G_MV_LIGHT: {
             int lightidx = offset / 24 - 2;
             if (lightidx >= 0 && lightidx <= MAX_LIGHTS) { // skip lookat
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
                 /* Command operands are resolved to native PSP addresses by seg_addr(). */
                 if (data == NULL) {
                     gfx_log_bad_data_source("light", data, sizeof(Light_t));
@@ -5101,7 +5777,7 @@ static void gfx_sp_movemem(uint8_t index, uint8_t offset, const void* data) {
         case G_MV_L0:
         case G_MV_L1:
         case G_MV_L2:
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
         {
             /* Command operands are resolved to native PSP addresses by seg_addr(). */
             if (data == NULL) {
@@ -5123,7 +5799,7 @@ static void gfx_sp_movemem(uint8_t index, uint8_t offset, const void* data) {
     }
 }
 
-static void gfx_sp_moveword(uint8_t index, uint16_t offset, uint32_t data) {
+static void gfx_sp_moveword(uint8_t index, uint16_t offset, uintptr_t data) {
     switch (index) {
         case G_MW_NUMLIGHT:
 #ifdef F3DEX_GBI_2
@@ -5167,6 +5843,12 @@ static void gfx_sp_texture(uint16_t sc, uint16_t tc, uint8_t level, uint8_t tile
     rsp.texture_scaling_factor.t = tc;
 }
 
+/* Snap shared U10.2 edges once. Rounding the scissor origin and height
+ * separately can leave a row between the scene and the letterbox fill. */
+static int gfx_screen_edge_y(int32_t y) {
+    return y * (int)gfx_current_dimensions.height / (4 * SCREEN_HEIGHT);
+}
+
 static void gfx_dp_set_scissor(uint32_t mode, uint32_t ulx, uint32_t uly, uint32_t lrx, uint32_t lry) {
     _UNUSED(mode);
 
@@ -5175,8 +5857,8 @@ static void gfx_dp_set_scissor(uint32_t mode, uint32_t ulx, uint32_t uly, uint32
     /* Quantize the top/bottom endpoints before converting to GU's bottom
      * origin. Rounding Y and height separately can move the top edge by two
      * pixels, exposing the clear color between MM's scene and black bars. */
-    const uint32_t top = uly * gfx_current_dimensions.height / (SCREEN_HEIGHT * 4U);
-    const uint32_t bottom = lry * gfx_current_dimensions.height / (SCREEN_HEIGHT * 4U);
+    const uint32_t top = gfx_screen_edge_y(uly);
+    const uint32_t bottom = gfx_screen_edge_y(lry);
 
     /* HUD scissor windows must follow the same aspect correction and anchor
      * as HUD vertices. Keep full-width scissors covering the whole display. */
@@ -5205,7 +5887,7 @@ static void gfx_dp_set_texture_image(uint32_t format, uint32_t size, uint32_t wi
     rdp.texture_to_load.fmt = format;
     rdp.texture_to_load.siz = size;
     rdp.texture_to_load.width = width;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     GFX_CAPTURE_CMD(rdp.texture_to_load.image_cmd, sCurrentCmd);
 #endif
 }
@@ -5243,7 +5925,7 @@ static void gfx_dp_set_tile(uint8_t fmt, uint32_t siz, uint32_t line, uint32_t t
         tileState->shifts = shifts;
         tileState->shiftt = shiftt;
         tileState->line_size_bytes = lineSizeBytes;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
         if (renderSlot == 1 && tmem == 0 && rdp.loaded_texture[0].addr != NULL) {
             const bool sourceChanged = rdp.textures_changed[0] ||
                                        (rdp.loaded_texture[1].addr != rdp.loaded_texture[0].addr) ||
@@ -5316,7 +5998,7 @@ static void gfx_dp_set_tile_size(uint8_t tile, uint16_t uls, uint16_t ult, uint1
     }
 }
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 static bool gfx_loaded_texture_matches_static_cache(int loadSlot, const uint8_t* sourceAddr,
                                                     uint32_t sizeBytes, uint32_t sourceSizeBytes,
                                                     uint32_t rowStrideBytes, uint8_t sourceNibbleOffset) {
@@ -5328,7 +6010,10 @@ static bool gfx_loaded_texture_matches_static_cache(int loadSlot, const uint8_t*
      * one of these cheap comparisons. */
     if (rdp.textures_changed[loadSlot] || (node == NULL) ||
         (node->texture_addr != sourceAddr) || (node->fmt != rdp.texture_to_load.fmt) ||
-        (node->siz != rdp.texture_to_load.siz) ||
+        /* A block may be transferred as 16-bit words but rendered as 4/8-bit
+         * texels. The render tile specifies the format of the cached image.
+         * A later descriptor or span change still marks it for reimport. */
+        (node->siz != gfx_get_texture_tile(loadSlot)->siz) ||
         (rdp.loaded_texture[loadSlot].addr != sourceAddr) ||
         (rdp.loaded_texture[loadSlot].size_bytes != sizeBytes) ||
         (rdp.loaded_texture[loadSlot].source_size_bytes != sourceSizeBytes) ||
@@ -5354,7 +6039,7 @@ static bool gfx_loaded_texture_matches_static_cache(int loadSlot, const uint8_t*
 
 static void gfx_dp_load_tlut(UNUSED uint8_t tile, uint32_t high_index) {
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     int loadSlot;
 
     if (tile != G_TX_LOADTILE || rdp.texture_to_load.siz != G_IM_SIZ_16b ||
@@ -5366,7 +6051,7 @@ static void gfx_dp_load_tlut(UNUSED uint8_t tile, uint32_t high_index) {
     SUPPORT_CHECK(tile == G_TX_LOADTILE);
     SUPPORT_CHECK(rdp.texture_to_load.siz == G_IM_SIZ_16b);
 #endif
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     const uint32_t paletteSize = (high_index + 1) * sizeof(uint16_t);
     const uint32_t paletteKey = gfx_texture_palette_key(rdp.texture_to_load.addr, paletteSize);
     bool paletteChanged = (rdp.palette != rdp.texture_to_load.addr) ||
@@ -5410,7 +6095,7 @@ static void gfx_dp_load_tlut(UNUSED uint8_t tile, uint32_t high_index) {
 #endif
 
     rdp.palette = rdp.texture_to_load.addr;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     rdp.palette_key = paletteKey;
     GFX_CAPTURE_CMD(rdp.loaded_texture[loadSlot].image_cmd, rdp.texture_to_load.image_cmd);
     GFX_CAPTURE_CMD(rdp.loaded_texture[loadSlot].load_cmd, sCurrentCmd);
@@ -5426,7 +6111,7 @@ static void gfx_dp_load_block(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t
     _UNUSED(dxt);
 
     if (tile == 1) return;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     int loadSlot;
 
     if (tile != G_TX_LOADTILE || uls != 0 || ult != 0 ||
@@ -5459,7 +6144,7 @@ static void gfx_dp_load_block(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t
             break;
     }
     uint32_t size_bytes = (lrs + 1) << word_size_shift;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     const bool sameStaticTexture =
         (size_bytes <= 4096U) &&
         gfx_loaded_texture_matches_static_cache(loadSlot, rdp.texture_to_load.addr, size_bytes,
@@ -5470,7 +6155,7 @@ static void gfx_dp_load_block(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t
     rdp.loaded_texture[loadSlot].source_size_bytes = size_bytes;
     rdp.loaded_texture[loadSlot].row_stride_bytes = 0;
     rdp.loaded_texture[loadSlot].source_nibble_offset = 0;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     GFX_CAPTURE_CMD(rdp.loaded_texture[loadSlot].image_cmd, rdp.texture_to_load.image_cmd);
     GFX_CAPTURE_CMD(rdp.loaded_texture[loadSlot].load_cmd, sCurrentCmd);
     if (size_bytes > 4096U) {
@@ -5485,7 +6170,7 @@ static void gfx_dp_load_block(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t
     rdp.loaded_texture[loadSlot].addr = rdp.texture_to_load.addr;
 #endif
     
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     if (!sameStaticTexture) {
         rdp.textures_changed[loadSlot] = true;
         gfx_mark_tri_pipeline_dirty();
@@ -5498,7 +6183,7 @@ static void gfx_dp_load_block(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t
 
 static void gfx_dp_load_tile(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t lrs, uint32_t lrt) {
     if (tile == 1) return;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     int loadSlot;
 
     if (tile != G_TX_LOADTILE || !gfx_texture_load_slot("load-tile-slot", &loadSlot)) {
@@ -5515,7 +6200,7 @@ static void gfx_dp_load_tile(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t 
     uint32_t source_ult = ult >> G_TEXTURE_IMAGE_FRAC;
     uint32_t source_lrs = lrs >> G_TEXTURE_IMAGE_FRAC;
     uint32_t source_lrt = lrt >> G_TEXTURE_IMAGE_FRAC;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     if (source_lrs < source_uls || source_lrt < source_ult) {
         gfx_log_bad_texture_source(loadSlot, "load-tile-bounds", rdp.texture_to_load.addr, 1);
         gfx_set_invalid_loaded_texture(loadSlot);
@@ -5541,7 +6226,7 @@ static void gfx_dp_load_tile(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t 
     rdp.loaded_texture[loadSlot].shadow = NULL;
     uint32_t source_size_bytes = height > 0 ? ((height - 1) * source_stride) + row_bytes : 0;
     const uint8_t* source_addr = rdp.texture_to_load.addr + (size_t)source_ult * source_stride + source_x_offset;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     const uint8_t sourceNibbleOffset = rdp.texture_to_load.siz == G_IM_SIZ_4b ? (source_uls & 1) : 0;
     const bool sameStaticTexture =
         (size_bytes <= 4096U) &&
@@ -5554,12 +6239,12 @@ static void gfx_dp_load_tile(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t 
     rdp.loaded_texture[loadSlot].row_stride_bytes = source_stride;
     rdp.loaded_texture[loadSlot].source_nibble_offset =
         rdp.texture_to_load.siz == G_IM_SIZ_4b ? (source_uls & 1) : 0;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     GFX_CAPTURE_CMD(rdp.loaded_texture[loadSlot].image_cmd, rdp.texture_to_load.image_cmd);
     GFX_CAPTURE_CMD(rdp.loaded_texture[loadSlot].load_cmd, sCurrentCmd);
 #endif
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     if (size_bytes > 4096U) {
         gfx_log_bad_texture_source(loadSlot, "load-tile-size", source_addr, size_bytes);
         gfx_set_invalid_loaded_texture(loadSlot);
@@ -5580,7 +6265,7 @@ static void gfx_dp_load_tile(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t 
     gfx_get_texture_tile(loadSlot)->lrt = lrt;
 #endif
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     if (!sameStaticTexture) {
         rdp.textures_changed[loadSlot] = true;
         gfx_mark_tri_pipeline_dirty();
@@ -5819,14 +6504,16 @@ static void gfx_dp_set_combine_mode(uint32_t rgb, uint32_t alpha, bool color_mul
     gfx_mark_tri_pipeline_dirty();
 }
 
-static GFX_DL_HANDLER void gfx_dp_set_combine(uint32_t w0, uint32_t w1) {
-    const uint32_t cycleType = rdp.other_mode_h & (3U << G_MDSFT_CYCLETYPE);
-    if (rdp.combine_w0 != w0 || rdp.combine_w1 != w1 || rdp.combine_cycle_type != cycleType) {
-        gfx_mark_tri_pipeline_dirty();
-    }
-    rdp.combine_w0 = w0;
-    rdp.combine_w1 = w1;
-    rdp.combine_cycle_type = cycleType;
+/* Decoded form of one SETCOMBINE command. The decoder below depends only on the
+ * two command words and the RDP cycle type, so its result can be memoized. */
+struct GfxCombineDecode {
+    uint32_t rgb, alpha;
+    bool color_mul_env, color_mul_prim, texture_blend, texture_blend_shade, two_texture_blend, two_texture_multiply,
+        two_texture_blend_uses_prim_lod, two_texture_alpha_blend, alpha_mul_env, flame_texture_atlas,
+        texture_tint_uses_prim_lod, texture_tint_uses_env_alpha, arrow_glow, texture_add;
+};
+
+static GFX_DL_HANDLER void gfx_dp_decode_combine(uint32_t w0, uint32_t w1, struct GfxCombineDecode* out) {
 #define COMB_FIELD(word, pos, width) (((word) >> (pos)) & ((1U << (width)) - 1))
     uint32_t rgbA0 = COMB_FIELD(w0, 20, 4);
     uint32_t rgbB0 = COMB_FIELD(w1, 28, 4);
@@ -5881,7 +6568,7 @@ static GFX_DL_HANDLER void gfx_dp_set_combine(uint32_t w0, uint32_t w1) {
     uint32_t rgbComb = color_comb(rgbA0, rgbB0, rgbC0, rgbD0);
     uint32_t alphaComb = color_comb(alphaA0, alphaB0, alphaC0, alphaD0);
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     if ((rgbA0 == G_CCMUX_1) && (rgbB0 == (G_CCMUX_0 & 0xF)) &&
         (rgbC0 == G_CCMUX_PRIMITIVE) && (rgbD0 == G_CCMUX_TEXEL0) &&
         (alphaA0 == G_ACMUX_0) && (alphaB0 == G_ACMUX_0) &&
@@ -5926,9 +6613,13 @@ static GFX_DL_HANDLER void gfx_dp_set_combine(uint32_t w0, uint32_t w1) {
     }
 
     if (((rdp.other_mode_h & (3U << G_MDSFT_CYCLETYPE)) == G_CYC_2CYCLE) &&
-        gfx_cc_is_one(alphaA0, alphaB0, alphaC0, alphaD0) &&
-        gfx_cc_is_combined_mul_primitive(alphaA1, alphaB1, alphaC1, alphaD1)) {
-        alphaComb = color_comb(G_ACMUX_0, G_ACMUX_0, G_ACMUX_0, G_ACMUX_PRIMITIVE);
+        gfx_cc_is_one(alphaA0, alphaB0, alphaC0, alphaD0)) {
+        if (gfx_cc_is_combined_mul_primitive(alphaA1, alphaB1, alphaC1, alphaD1)) {
+            alphaComb = color_comb(G_ACMUX_0, G_ACMUX_0, G_ACMUX_0, G_ACMUX_PRIMITIVE);
+        } else if (gfx_cc_is_combined_mul_shade(alphaA1, alphaB1, alphaC1, alphaD1)) {
+            // Zora's Domain waterfall foam fades to transparent at the outer vertices.
+            alphaComb = color_comb(G_ACMUX_0, G_ACMUX_0, G_ACMUX_0, G_ACMUX_SHADE);
+        }
     }
 
     if (gfx_cc_is_two_cycle_texture_blend_mul_color(rgbA0, rgbB0, rgbC0, rgbD0, rgbA1, rgbB1, rgbC1,
@@ -6139,12 +6830,86 @@ static GFX_DL_HANDLER void gfx_dp_set_combine(uint32_t w0, uint32_t w1) {
     }
 #endif
 
-    gfx_dp_set_combine_mode(rgbComb, alphaComb, colorMulEnv, colorMulPrim, textureBlend, textureBlendShade,
-                            twoTextureBlend, twoTextureMultiply, twoTextureBlendUsesPrimLod,
-                            twoTextureAlphaBlend, alphaMulEnv, flameTextureAtlas,
-                            textureTintUsesPrimLod || singleTexturePrimLodTint,
-                            singleTextureEnvAlphaTint, arrowGlow, textureAdd);
+    out->rgb = rgbComb;
+    out->alpha = alphaComb;
+    out->color_mul_env = colorMulEnv;
+    out->color_mul_prim = colorMulPrim;
+    out->texture_blend = textureBlend;
+    out->texture_blend_shade = textureBlendShade;
+    out->two_texture_multiply = twoTextureMultiply;
+    out->two_texture_blend = twoTextureBlend;
+    out->two_texture_blend_uses_prim_lod = twoTextureBlendUsesPrimLod;
+    out->two_texture_alpha_blend = twoTextureAlphaBlend;
+    out->alpha_mul_env = alphaMulEnv;
+    out->flame_texture_atlas = flameTextureAtlas;
+    out->texture_tint_uses_prim_lod = textureTintUsesPrimLod || singleTexturePrimLodTint;
+    out->texture_tint_uses_env_alpha = singleTextureEnvAlphaTint;
+    out->arrow_glow = arrowGlow;
+    out->texture_add = textureAdd;
 #undef COMB_FIELD
+}
+
+/* Character display lists reissue a handful of combiners for every limb and
+ * material (about 265 commands per frame in a busy Gerudo Fortress scene).
+ * The full decoder is ~8 KB of pattern matching; running it each time evicts
+ * the rest of the hot renderer from Allegrex's 16 KB instruction cache. */
+/* Set-associative: a direct-mapped table already collides among the ten
+ * combiners used by Gerudo guards, Link and common effects. */
+#define GFX_COMBINE_MEMO_SETS 16
+#define GFX_COMBINE_MEMO_WAYS 4
+struct GfxCombineMemoEntry {
+    uint32_t w0, w1, cycle;
+    bool valid;
+    struct GfxCombineDecode decode;
+};
+static struct GfxCombineMemoEntry sCombineMemo[GFX_COMBINE_MEMO_SETS][GFX_COMBINE_MEMO_WAYS];
+static uint8_t sCombineMemoNext[GFX_COMBINE_MEMO_SETS];
+
+static inline uint32_t gfx_combine_memo_set(uint32_t w0, uint32_t w1, uint32_t cycle) {
+    return (((w0 ^ (w1 * 0x9E3779B1U) ^ cycle) * 0x85EBCA6BU) >> 28) & (GFX_COMBINE_MEMO_SETS - 1);
+}
+
+static inline const struct GfxCombineDecode* gfx_combine_memo_find(uint32_t w0, uint32_t w1, uint32_t cycle) {
+    const struct GfxCombineMemoEntry* set = sCombineMemo[gfx_combine_memo_set(w0, w1, cycle)];
+
+    for (uint32_t way = 0; way < GFX_COMBINE_MEMO_WAYS; way++) {
+        if (set[way].valid && set[way].w0 == w0 && set[way].w1 == w1 && set[way].cycle == cycle) {
+            return &set[way].decode;
+        }
+    }
+    return NULL;
+}
+
+static void gfx_dp_set_combine(uint32_t w0, uint32_t w1) {
+    const uint32_t cycle = rdp.other_mode_h & (3U << G_MDSFT_CYCLETYPE);
+    const struct GfxCombineDecode* d = gfx_combine_memo_find(w0, w1, cycle);
+
+    if (rdp.combine_w0 != w0 || rdp.combine_w1 != w1 || rdp.combine_cycle_type != cycle) {
+        gfx_mark_tri_pipeline_dirty();
+    }
+    rdp.combine_w0 = w0;
+    rdp.combine_w1 = w1;
+    rdp.combine_cycle_type = cycle;
+    if (d == NULL) {
+        const uint32_t setIndex = gfx_combine_memo_set(w0, w1, cycle);
+        const uint32_t way = sCombineMemoNext[setIndex];
+        struct GfxCombineMemoEntry* entry = &sCombineMemo[setIndex][way];
+
+        sCombineMemoNext[setIndex] = (way + 1) & (GFX_COMBINE_MEMO_WAYS - 1);
+        gfx_dp_decode_combine(w0, w1, &entry->decode);
+        entry->w0 = w0;
+        entry->w1 = w1;
+        entry->cycle = cycle;
+        entry->valid = true;
+        d = &entry->decode;
+    }
+
+    gfx_dp_set_combine_mode(d->rgb, d->alpha, d->color_mul_env, d->color_mul_prim, d->texture_blend,
+                            d->texture_blend_shade, d->two_texture_blend, d->two_texture_multiply,
+                            d->two_texture_blend_uses_prim_lod,
+                            d->two_texture_alpha_blend, d->alpha_mul_env, d->flame_texture_atlas,
+                            d->texture_tint_uses_prim_lod, d->texture_tint_uses_env_alpha, d->arrow_glow,
+                            d->texture_add);
 }
 
 static void gfx_dp_set_env_color(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
@@ -6233,21 +6998,21 @@ static void gfx_draw_rectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_t lr
         ulyf = 0.0f;
         lrxf = gfx_current_dimensions.width;
         lryf = gfx_current_dimensions.height;
+    } else if (force_full_width) {
+        ulxf = 0.0f;
+        lrxf = gfx_current_dimensions.width;
+        ulyf = gfx_screen_edge_y(uly);
+        lryf = gfx_screen_edge_y(lry);
     } else {
         const float halfWidth = (float)gfx_current_dimensions.width * 0.5f;
         const float hudOffset = gfx_hud_anchor_offset_pixels();
 
-        if (force_full_width) {
-            ulxf = 0.0f;
-            lrxf = gfx_current_dimensions.width;
-        } else {
-            ulxf = ulxf / (4.0f * HALF_SCREEN_WIDTH) - 1.0f;
-            lrxf = lrxf / (4.0f * HALF_SCREEN_WIDTH) - 1.0f;
-            ulxf = gfx_adjust_x_for_aspect_ratio(ulxf);
-            lrxf = gfx_adjust_x_for_aspect_ratio(lrxf);
-            ulxf = (ulxf * halfWidth) + halfWidth + hudOffset;
-            lrxf = (lrxf * halfWidth) + halfWidth + hudOffset;
-        }
+        ulxf = ulxf / (4.0f * HALF_SCREEN_WIDTH) - 1.0f;
+        lrxf = lrxf / (4.0f * HALF_SCREEN_WIDTH) - 1.0f;
+        ulxf = gfx_adjust_x_for_aspect_ratio(ulxf);
+        lrxf = gfx_adjust_x_for_aspect_ratio(lrxf);
+        ulxf = (ulxf * halfWidth) + halfWidth + hudOffset;
+        lrxf = (lrxf * halfWidth) + halfWidth + hudOffset;
 
         /* Use the same endpoint mapping as SetScissor. Passing through NDC
          * first introduces cancellation at exact integer pixel boundaries. */
@@ -6292,7 +7057,7 @@ static void gfx_draw_rectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_t lr
     }
 }
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 typedef struct GfxRectAxisSegment {
     int32_t screenStart;
     int32_t screenEnd;
@@ -6410,7 +7175,7 @@ static void gfx_dp_texture_rectangle(int32_t ulx, int32_t uly, int32_t lrx, int3
     }
     #endif
     
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     if (!flip) {
         const TextureTileState* tileState = gfx_get_texture_tile(0);
         GfxRectAxisSegment xSegments[3];
@@ -6602,7 +7367,7 @@ static inline bool gfx_addr_looks_segmented(uintptr_t addr) {
     }
 
     segmentMapped = rsp.segments[segment] != NULL;
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     segmentMapped = segmentMapped || (gSegments[segment] != 0);
 #endif
 
@@ -6615,6 +7380,16 @@ static inline bool gfx_addr_looks_segmented(uintptr_t addr) {
     if ((offset == 0) && segmentMapped) {
         return true;
     }
+
+#if GFX_PSP_GE
+    /* Link and Kafei bind their 0x3800-byte mask object at segment A.
+     * The PSP arena spans 0x0A000000, so a range check alone would run
+     * unrelated heap data as the mask DL (e.g. Keaton at 0x0A0004A0). */
+    if (segment == 0x0A && offset < 0x3800 && rsp.segments[segment] != NULL &&
+        OotPsp_IsSystemHeapRange(rsp.segments[segment], 0x3800)) {
+        return true;
+    }
+#endif
 
     /*
      * Provenance has to win over the low-offset collision heuristic.  Native
@@ -6717,7 +7492,7 @@ static bool gfx_validate_dl_cursor(uintptr_t raw, Gfx** cmdP) {
         return false;
     }
 
-    if ((normalized & (sizeof(Gfx) - 1)) != 0) {
+    if ((normalized & (_Alignof(Gfx) - 1)) != 0) {
         gfx_log_bad_dl_cursor("unaligned", raw, normalized);
         return false;
     }
@@ -6752,6 +7527,7 @@ static inline void* gfx_runtime_symbol_addr(uintptr_t addr) {
 }
 
 static __attribute__((noinline)) void *gfx_resolve_segmented_address_slow(uintptr_t w1) {
+    OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_SEG_ADDR);
     void* runtimeSymbol = gfx_runtime_symbol_addr(w1);
 
     if (runtimeSymbol != NULL) {
@@ -6768,7 +7544,7 @@ static __attribute__((noinline)) void *gfx_resolve_segmented_address_slow(uintpt
             uintptr_t normalized;
             void* translated;
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
             if (!gfx_addr_is_native(baseValue) && gfx_addr_looks_segmented(baseValue) &&
                 gfx_addr_looks_segmented(translatedValue) &&
                 (translatedValue != w1)) {
@@ -6790,9 +7566,9 @@ static __attribute__((noinline)) void *gfx_resolve_segmented_address_slow(uintpt
             return translated;
         }
 
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
         if (gSegments[segment] != 0) {
-            uintptr_t translatedValue = gSegments[segment] + offset + K0BASE;
+            uintptr_t translatedValue = gSegments[segment] + offset + GFX_GSEGMENT_K0BASE;
             uintptr_t normalized;
             void* translated;
 
@@ -6801,7 +7577,7 @@ static __attribute__((noinline)) void *gfx_resolve_segmented_address_slow(uintpt
             }
 
             translated = (void*)translatedValue;
-            gfx_log_segment_translation(w1, (void*)(gSegments[segment] + K0BASE), translated);
+            gfx_log_segment_translation(w1, (void*)(gSegments[segment] + GFX_GSEGMENT_K0BASE), translated);
             return translated;
         }
 #endif
@@ -6822,7 +7598,7 @@ static __attribute__((noinline)) void *gfx_resolve_segmented_address_slow(uintpt
 }
 
 static __attribute__((noinline, no_instrument_function)) void *seg_addr(uintptr_t w1) {
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     uint8_t segment = w1 >> 24;
     uintptr_t rspBase = 0;
     uintptr_t globalBase = 0;
@@ -6830,6 +7606,17 @@ static __attribute__((noinline, no_instrument_function)) void *seg_addr(uintptr_
     size_t cacheIndex;
     GfxSegmentAddressCacheEntry* entry;
     void* resolved;
+
+#if OOT_PSP_ME_RENDER && !OOT_PSP_GFX_DIAGNOSTICS
+    /* Dynamic matrices and display-list calls frequently point straight into
+     * a graph pool. Nonzero offsets with known native provenance take priority
+     * over segments 8-B even when an eye texture has rebound the segment. */
+    if ((w1 & 0x00ffffffU) && gfx_addr_is_native(w1) &&
+        w1 != (uintptr_t)&D_01000000 && w1 != PSP_ASSET_SYMBOL_GIDENTITYMTX &&
+        (gfx_is_graph_pool_range(w1, 1) || gfx_is_static_prx_range(w1, 1))) {
+        return (void*)w1;
+    }
+#endif
 
     /* D_01000000 is a native linker symbol used as a stand-in for segment 1,
      * so its result follows segment 1 rather than the pointer's numeric high
@@ -6843,6 +7630,17 @@ static __attribute__((noinline, no_instrument_function)) void *seg_addr(uintptr_
             globalBase = gSegments[segment];
         }
     }
+
+#if OOT_PSP_ME_RENDER && !OOT_PSP_GFX_DIAGNOSTICS
+    /* Room and object offsets outside the native window are unambiguous.
+     * Adding a direct base is cheaper than probing the address cache. Keep
+     * aliases, chained segments and runtime symbols on the normal path. */
+    if (rspBase && !gfx_addr_is_native(w1) && gfx_addr_is_native(rspBase) &&
+        w1 != PSP_ASSET_SYMBOL_GIDENTITYMTX && w1 != (uintptr_t)&D_01000000) {
+        uintptr_t address = rspBase + (w1 & 0x00FFFFFFU);
+        if (gfx_addr_is_native(address)) return (void*)address;
+    }
+#endif
 
     /* Object display lists reuse small operands such as 0x06000000 with many
      * different segment bases. Hashing only the operand made every object
@@ -6881,8 +7679,13 @@ static __attribute__((noinline, no_instrument_function)) void *seg_addr(uintptr_
 #endif
 }
 
-#if defined(TARGET_PSP) && defined(F3DEX_GBI_2)
+#if GFX_PSP_GE && defined(F3DEX_GBI_2)
+#if defined(TARGET_PC)
+/* A 320x240 room fits at native resolution in the 512x256 RGBA16 staging area. */
+#define GFX_S2DEX_BG_MAX_UPLOAD_WIDTH 512U
+#else
 #define GFX_S2DEX_BG_MAX_UPLOAD_WIDTH 256U
+#endif
 #define GFX_S2DEX_BG_MAX_UPLOAD_HEIGHT 256U
 
 static void gfx_s2dex_bg_compute_upload_size(uint32_t sourceWidth, uint32_t sourceHeight, uint32_t* contentWidth,
@@ -6920,7 +7723,6 @@ static bool gfx_s2dex_bg_upload_rgba16_texture(const uint8_t* source, uint32_t w
                                                uint32_t contentHeight, uint32_t uploadWidth, uint32_t uploadHeight,
                                                struct TextureHashmapNode* node) {
     const size_t uploadSize = (size_t)uploadWidth * uploadHeight * sizeof(uint16_t);
-    GfxTextureSwapState swapState;
     uint16_t* dst;
 
     if (uploadSize > sizeof(psp_texture_stage_buf)) {
@@ -6930,7 +7732,7 @@ static bool gfx_s2dex_bg_upload_rgba16_texture(const uint8_t* source, uint32_t w
 
     memset(psp_texture_stage_buf, 0, uploadSize);
     dst = (uint16_t*)psp_texture_stage_buf;
-    swapState = gfx_texture_source_swap_state(source, sourceSpan);
+    GfxTextureSwapState swapState = gfx_texture_source_swap_state(source, sourceSpan);
 
     for (uint32_t y = 0; y < contentHeight; y++) {
         uint32_t sourceY = (uint64_t)y * height / contentHeight;
@@ -6996,7 +7798,11 @@ static bool gfx_s2dex_bg_prepare_texture(const uint8_t* source, uint32_t width, 
         return false;
     }
 
+#ifdef TARGET_VITA
+    uploadSize = ((uploadWidth + 7U) & ~7U) * uploadHeight * sizeof(uint32_t);
+#else
     uploadSize = uploadWidth * uploadHeight * sizeof(uint16_t);
+#endif
     if (!texman_vram_space_available(uploadSize) || !texman_texture_slot_available()) {
         gfx_texture_cache_clear();
     }
@@ -7200,19 +8006,20 @@ static bool gfx_translate_dl_cursor(Gfx** cmdP) {
 #define C1(pos, width) ((cmd->words.w1 >> (pos)) & ((1U << width) - 1))
 
 /* Native mesh cache deliberately accepts only a state-free F3DEX2 suffix:
- * VTX/TRI1/TRI2/ENDDL, immutable packed assets, unlit SHADE with at most one immutable texture.
- * No command or asset pointer is read again on a hit. Material changes before
- * the suffix continue through the normal interpreter/pipeline state cache. */
+ * VTX/TRI1/TRI2/ENDDL, unlit SHADE with at most one texture. Commands and vertex
+ * loads are snapshotted and compared on reuse, so CPU-written and generated
+ * meshes have the same lifetime rules as loaded objects. Materials continue
+ * through the ordinary pipeline and texture cache on every draw. */
 #ifndef OOT_PSP_NATIVE_MESH_ENTRIES
 #define OOT_PSP_NATIVE_MESH_ENTRIES 8
 #endif
 #define NATIVE_MESH_VERTICES 128
 #define NATIVE_MESH_INDICES 768
-#if defined(TARGET_PSP) && defined(F3DEX_GBI_2) && OOT_PSP_NATIVE_MESH_ENTRIES > 0
+#define NATIVE_MESH_COMMANDS 512
+#if GFX_PSP_GE && defined(F3DEX_GBI_2) && OOT_PSP_NATIVE_MESH_ENTRIES > 0
 extern void gfx_scegu_draw_native_mesh(const void* vertices, const uint16_t* indices,
                                       unsigned int count, const float model[4][4], uint32_t cull);
 struct NativeMaterial {
-    const uint8_t* texture;
     uint32_t geometry_mode, white_alpha;
     float u_scale, v_scale, u_bias, v_bias;
     uint16_t s, t;
@@ -7220,16 +8027,20 @@ struct NativeMaterial {
 struct NativeMesh {
     const Gfx* commands;
     Gfx* end;
-    uint32_t generation;
     struct NativeMaterial material;
-    uintptr_t segments[4];
+    uintptr_t segments[NUM_SEGMENTS * 2];
     uint64_t written;
     uint16_t final[MAX_VERTICES];
-    uint16_t vertex_count, index_count;
+    uint16_t vertex_count, index_count, command_count, load_count;
     bool pinned, valid;
     uint8_t pending_groups;
     float min[3], max[3];
     Vtx source[NATIVE_MESH_VERTICES];
+    Gfx command_source[NATIVE_MESH_COMMANDS];
+    struct {
+        const Vtx* source;
+        uint16_t first, count;
+    } loads[NATIVE_MESH_VERTICES];
     psp_fast_t vertices[NATIVE_MESH_VERTICES] __attribute__((aligned(16)));
     uint16_t indices[NATIVE_MESH_INDICES] __attribute__((aligned(16)));
 };
@@ -7272,7 +8083,7 @@ static void gfx_native_materialize(uint64_t mask) {
             struct LoadedVertex* d = &rsp.loaded_vertices[j];
             const Vtx* source = &p->mesh->source[p->mesh->final[j]];
             const Vtx_t* v = &source->v;
-            gfx_transform_vertices_vfpu(d, source, 1, &state);
+            gfx_transform_vertices(d, source, 1, &state);
             d->_x *= p->aspect;
             d->w = d->_w;
             d->u = (int16_t)((v->tc[0] * p->s) >> 16);
@@ -7293,31 +8104,52 @@ static void gfx_native_materialize(uint64_t mask) {
     }
 }
 
-static bool gfx_native_immutable(const void* ptr, size_t size) {
-    uint32_t flags;
-    const uint32_t required = OOT_PSP_EXTERNAL_ASSET_NATIVE | OOT_PSP_EXTERNAL_ASSET_IMMUTABLE_MESH;
-    return OotPsp_GetLoadedExternalAssetRangeFlags(ptr, size, &flags) && (flags & required) == required;
+static bool gfx_native_matches(const struct NativeMesh* mesh) {
+    size_t size = mesh->command_count * sizeof(Gfx);
+
+    if (!mesh->valid || !gfx_is_valid_native_dl_range((uintptr_t)mesh->commands, size) ||
+        memcmp(mesh->commands, mesh->command_source, size) != 0) return false;
+    for (unsigned int i = 0; i < mesh->load_count; i++) {
+        const Vtx* source = mesh->loads[i].source;
+        size = mesh->loads[i].count * sizeof(Vtx);
+        if (!gfx_is_valid_native_read_range((uintptr_t)source, size) ||
+            memcmp(source, &mesh->source[mesh->loads[i].first], size) != 0) return false;
+    }
+    return true;
+}
+
+/* A material change before ENDDL disqualifies the whole suffix. Check
+ * opcodes before evicting a mesh or converting any of its vertices. */
+static bool gfx_native_has_mesh_suffix(const Gfx* cmd) {
+    for (unsigned int i = 0; i < NATIVE_MESH_COMMANDS; i++, cmd++) {
+        if (!gfx_is_valid_native_dl_range((uintptr_t)cmd, sizeof(*cmd))) return false;
+        const unsigned int op = cmd->words.w0 >> 24;
+        if (op == (uint8_t)G_ENDDL) return true;
+        if (op != G_VTX && op != G_TRI1 && op != G_TRI2) return false;
+    }
+    return false;
 }
 
 static bool gfx_native_build(struct NativeMesh* mesh, Gfx* cmd) {
     uint16_t slots[MAX_VERTICES];
     memset(slots, 0xff, sizeof(slots));
-    mesh->vertex_count = mesh->index_count = 0;
+    mesh->vertex_count = mesh->index_count = mesh->command_count = mesh->load_count = 0;
     mesh->written = 0;
-    if (mesh->material.texture && !gfx_native_immutable(mesh->material.texture, rdp.loaded_texture[0].source_size_bytes)) return false;
-    for (unsigned int command = 0; command < 512; command++, cmd++) {
-        if (!gfx_native_immutable(cmd, sizeof(*cmd))) return false;
+    for (unsigned int command = 0; command < NATIVE_MESH_COMMANDS; command++, cmd++) {
+        if (!gfx_is_valid_native_dl_range((uintptr_t)cmd, sizeof(*cmd))) return false;
+        mesh->command_source[mesh->command_count++] = *cmd;
         const uint32_t w0 = cmd->words.w0;
         const unsigned int op = w0 >> 24;
         if (op == G_VTX) {
             uint32_t count, dest;
             uintptr_t raw = cmd->words.w1;
-            /* Only object/keep mappings are part of this cache key. */
-            if (raw < PSP_NATIVE_ADDR_START && (raw >> 24) != 4 && (raw >> 24) != 6) return false;
             if (!gfx_decode_vertex_cmd_f3dex2(w0, &count, &dest) ||
                 mesh->vertex_count + count > NATIVE_MESH_VERTICES) return false;
             const Vtx* source = seg_addr(raw);
-            if (!gfx_native_immutable(source, count * sizeof(Vtx))) return false;
+            if (!gfx_is_valid_native_read_range((uintptr_t)source, count * sizeof(Vtx))) return false;
+            mesh->loads[mesh->load_count].source = source;
+            mesh->loads[mesh->load_count].first = mesh->vertex_count;
+            mesh->loads[mesh->load_count++].count = count;
             for (unsigned int j = 0; j < count; j++) {
                 unsigned int index = mesh->vertex_count++;
                 psp_fast_t* v = &mesh->vertices[index];
@@ -7370,7 +8202,7 @@ static bool gfx_native_visible(const struct NativeMesh* mesh) {
         for (unsigned int axis = 0; axis < 3; axis++) v[axis] = (i & (1 << axis)) ? mesh->max[axis] : mesh->min[axis];
         v[3] = 1;
         gfx_transform_vec4(model, rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1], v);
-        gfx_transform_vec4(clip, rsp.P_matrix, model);
+        gfx_transform_vec4(clip, sClipProjection, model);
         const float w = clip[3];
         if (!(w > 0.001f && fabsf(clip[0]) < w &&
               fabsf(clip[1]) < w && fabsf(clip[2]) < w)) return false;
@@ -7399,7 +8231,6 @@ static GFX_DL_HANDLER bool gfx_native_try(Gfx** cursor) {
     material.geometry_mode = rsp.geometry_mode;
     material.white_alpha = state->use_alpha && state->comb->vertex_color_source[1] == CC_0;
     if (state->use_texture) {
-        material.texture = rdp.loaded_texture[0].addr;
         material.u_scale = state->tex_u_scale[0];
         material.v_scale = state->tex_v_scale[0];
         material.u_bias = state->tex_u_bias[0];
@@ -7407,26 +8238,32 @@ static GFX_DL_HANDLER bool gfx_native_try(Gfx** cursor) {
         material.s = rsp.texture_scaling_factor.s;
         material.t = rsp.texture_scaling_factor.t;
     }
-    const uint32_t generation = OotPsp_GetExternalAssetGeneration();
-    const uintptr_t segments[4] = { (uintptr_t)rsp.segments[4], (uintptr_t)rsp.segments[6], gSegments[4], gSegments[6] };
+    uintptr_t segments[NUM_SEGMENTS * 2];
+    for (unsigned int i = 0; i < NUM_SEGMENTS; i++) {
+        segments[i] = (uintptr_t)rsp.segments[i];
+        segments[NUM_SEGMENTS + i] = gSegments[i];
+    }
     struct NativeMesh* mesh = NULL;
     for (unsigned int i = 0; i < OOT_PSP_NATIVE_MESH_ENTRIES; i++) {
         struct NativeMesh* candidate = &sNativeMeshes[i];
-        if (candidate->commands == *cursor && candidate->generation == generation &&
+        if (candidate->commands == *cursor &&
             memcmp(candidate->segments, segments, sizeof(segments)) == 0 &&
-            memcmp(&candidate->material, &material, sizeof(material)) == 0) {
+            memcmp(&candidate->material, &material, sizeof(material)) == 0 && gfx_native_matches(candidate)) {
             mesh = candidate;
             break;
         }
     }
     if (!mesh) {
+        if (!gfx_native_has_mesh_suffix(*cursor)) return false;
         for (unsigned int i = 0; i < OOT_PSP_NATIVE_MESH_ENTRIES; i++) {
             struct NativeMesh* candidate = &sNativeMeshes[sNativeMeshVictim++ % OOT_PSP_NATIVE_MESH_ENTRIES];
             if (!candidate->pinned && !candidate->pending_groups) { mesh = candidate; break; }
         }
         if (!mesh) return false;
+        /* A changed source gets separate storage while old draws or deferred
+         * RSP slots still refer to a previous snapshot. Failed builds are
+         * retried next time: a writer may turn a fallback list into a mesh. */
         mesh->commands = *cursor;
-        mesh->generation = generation;
         mesh->material = material;
         memcpy(mesh->segments, segments, sizeof(segments));
         mesh->valid = gfx_native_build(mesh, *cursor);
@@ -7461,7 +8298,7 @@ static GFX_DL_HANDLER bool gfx_native_try(Gfx** cursor) {
         p->mesh = mesh;
         mesh->pending_groups++;
         memcpy(p->model, rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1], sizeof(p->model));
-        memcpy(p->projection, rsp.P_matrix, sizeof(p->projection));
+        memcpy(p->projection, sClipProjection, sizeof(p->projection));
         p->aspect = 1.0f; /* Native meshes use the unadjusted world projection. */
         p->s = rsp.texture_scaling_factor.s;
         p->t = rsp.texture_scaling_factor.t;
@@ -7472,6 +8309,10 @@ static GFX_DL_HANDLER bool gfx_native_try(Gfx** cursor) {
 }
 #else
 #define gfx_native_try(cursor) false
+#endif
+
+#if OOT_PSP_ME_RENDER
+static uint32_t sGfxYieldTick;
 #endif
 
 static void gfx_run_dl(Gfx* cmd) {
@@ -7485,10 +8326,16 @@ static void gfx_run_dl(Gfx* cmd) {
 
     for (;;) {
         uint32_t opcode = cmd->words.w0 >> 24;
-#if defined(TARGET_PSP) && defined(OOTDEBUG)
+#if OOT_PSP_ME_RENDER
+        /* An audio job waits at most a few hundred commands for the ME. */
+        if ((++sGfxYieldTick & 255U) == 0) {
+            OotPspMeRender_Yield();
+        }
+#endif
+#if GFX_PSP_GE && defined(OOTDEBUG)
         sPerformanceCommandCount++;
 #endif
-#if defined(TARGET_PSP) && OOT_PSP_GFX_DIAGNOSTICS
+#if GFX_PSP_GE && OOT_PSP_GFX_DIAGNOSTICS
         sCurrentCmd.addr = (uintptr_t)cmd;
         sCurrentCmd.w0 = cmd->words.w0;
         sCurrentCmd.w1 = cmd->words.w1;
@@ -7496,13 +8343,15 @@ static void gfx_run_dl(Gfx* cmd) {
         
         switch (opcode) {
             // RSP commands:
-            case G_MTX:
+            case G_MTX: {
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_MTX);
 #ifdef F3DEX_GBI_2
                 gfx_sp_matrix(C0(0, 8) ^ G_MTX_PUSH, (const int32_t *) seg_addr(cmd->words.w1));
 #else
                 gfx_sp_matrix(C0(16, 8), (const int32_t *) seg_addr(cmd->words.w1));
 #endif
                 break;
+            }
             case (uint8_t)G_POPMTX:
 #ifdef F3DEX_GBI_2
                 gfx_sp_pop_matrix(cmd->words.w1 / 64);
@@ -7535,12 +8384,7 @@ static void gfx_run_dl(Gfx* cmd) {
                 rsp.rdp_half_1 = cmd->words.w1;
                 break;
             case (uint8_t)G_BRANCH_Z:
-                /*
-                 * The PSP path does not retain the RSP's fixed-point screen Z.
-                 * Follow the detailed branch so conditional scene chunks are
-                 * rendered instead of falling through to an empty display list.
-                 */
-                if (rsp.rdp_half_1 != 0) {
+                if (rsp.rdp_half_1 != 0 && gfx_sp_branch_less_w(C0(0, 12), (int32_t)cmd->words.w1)) {
                     Gfx* branchTarget = (Gfx*)seg_addr(rsp.rdp_half_1);
 
                     if (!gfx_translate_dl_cursor(&branchTarget)) {
@@ -7551,10 +8395,18 @@ static void gfx_run_dl(Gfx* cmd) {
                     continue;
                 }
                 break;
-            case G_VTX:
-                if (gfx_native_try(&cmd)) continue;
+            case G_VTX: {
+                bool nativeMesh;
+                {
+                    OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_NATIVE_MESH);
+                    nativeMesh = gfx_native_try(&cmd);
+                }
+                if (nativeMesh) continue;
+            }
+            {
 #ifdef F3DEX_GBI_2
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_VTX);
                 if (!gfx_sp_vertex_f3dex2(cmd->words.w0, cmd->words.w1)) {
                     return;
                 }
@@ -7573,6 +8425,7 @@ static void gfx_run_dl(Gfx* cmd) {
                 }
 #endif
                 break;
+            }
             case (uint8_t)G_CULLDL:
             {
                 uint32_t firstVertex;
@@ -7619,7 +8472,7 @@ static void gfx_run_dl(Gfx* cmd) {
                 cmd = target;
                 continue;
             }
-#if defined(TARGET_PSP) && defined(F3DEX_GBI_2)
+#if GFX_PSP_GE && defined(F3DEX_GBI_2)
             case (uint8_t)G_BG_1CYC:
             case (uint8_t)G_BG_COPY:
                 gfx_sp_s2dex_bg_rect(opcode, seg_addr(cmd->words.w1));
@@ -7643,7 +8496,8 @@ static void gfx_run_dl(Gfx* cmd) {
                 gfx_sp_geometry_mode(cmd->words.w1, 0);
                 break;
 #endif
-            case (uint8_t)G_TRI1:
+            case (uint8_t)G_TRI1: {
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_TRI);
 #ifdef F3DEX_GBI_2
                 gfx_sp_triangles(cmd->words.w0, 0, 1);
 #elif defined(F3DEX_GBI) || defined(F3DLP_GBI)
@@ -7652,15 +8506,20 @@ static void gfx_run_dl(Gfx* cmd) {
                 gfx_sp_triangles(cmd->words.w1, 0, 1);
 #endif
                 break;
+            }
 #if defined(F3DEX_GBI_2) || defined(F3DEX_GBI) || defined(F3DLP_GBI)
-            case (uint8_t)G_TRI2:
+            case (uint8_t)G_TRI2: {
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_TRI);
                 gfx_sp_triangles(cmd->words.w0, cmd->words.w1, 2);
                 break;
+            }
 #endif
 #ifdef F3DEX_GBI_2
-            case (uint8_t)G_QUAD:
+            case (uint8_t)G_QUAD: {
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_TRI);
                 gfx_sp_triangles(cmd->words.w0, cmd->words.w1, 2);
                 break;
+            }
 #endif
             case (uint8_t)G_SETOTHERMODE_L:
 #ifdef F3DEX_GBI_2
@@ -7679,6 +8538,14 @@ static void gfx_run_dl(Gfx* cmd) {
             
             // RDP Commands:
             case G_NOOP:
+#if OOT_PSP_ME_RENDER
+                if ((cmd->words.w0 & 0x00ffff00U) == OOT_PSP_FLEX_BOUNDS_CMD) {
+                    if (gfx_flex_outside(cmd->words.w0 & 255, cmd->words.w1)) {
+                        cmd += cmd->words.w1 & 255;
+                    }
+                    break;
+                }
+#endif
                 if ((cmd->words.w0 & 0x00ffffffU) == OOT_PSP_SHADOW_CMD) {
                     gfx_flush();
                     sPendingShadowMask = (const OotPspShadowMask*)seg_addr(cmd->words.w1);
@@ -7691,24 +8558,36 @@ static void gfx_run_dl(Gfx* cmd) {
             case G_RDPSETOTHERMODE:
                 gfx_dp_set_other_mode(cmd->words.w0 & 0x00FFFFFFU, cmd->words.w1);
                 break;
-            case G_SETTIMG:
+            case G_SETTIMG: {
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_TEX_CMDS);
                 gfx_dp_set_texture_image(C0(21, 3), C0(19, 2), C0(0, 12) + 1, seg_addr(cmd->words.w1));
                 break;
-            case G_LOADBLOCK:
+            }
+            case G_LOADBLOCK: {
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_TEX_CMDS);
                 gfx_dp_load_block(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
                 break;
-            case G_LOADTILE:
+            }
+            case G_LOADTILE: {
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_TEX_CMDS);
                 gfx_dp_load_tile(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
                 break;
-            case G_SETTILE:
+            }
+            case G_SETTILE: {
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_TEX_CMDS);
                 gfx_dp_set_tile(C0(21, 3), C0(19, 2), C0(9, 9), C0(0, 9), C1(24, 3), C1(20, 4), C1(18, 2), C1(14, 4), C1(10, 4), C1(8, 2), C1(4, 4), C1(0, 4));
                 break;
-            case G_SETTILESIZE:
+            }
+            case G_SETTILESIZE: {
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_TEX_CMDS);
                 gfx_dp_set_tile_size(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
                 break;
-            case G_LOADTLUT:
+            }
+            case G_LOADTLUT: {
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_TEX_CMDS);
                 gfx_dp_load_tlut(C1(24, 3), C1(14, 10));
                 break;
+            }
             case G_SETENVCOLOR:
                 gfx_dp_set_env_color(C1(24, 8), C1(16, 8), C1(8, 8), C1(0, 8));
                 break;
@@ -7724,9 +8603,11 @@ static void gfx_run_dl(Gfx* cmd) {
             case G_SETPRIMDEPTH:
                 gfx_dp_set_prim_depth(C1(16, 16));
                 break;
-            case G_SETCOMBINE:
+            case G_SETCOMBINE: {
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_COMBINE);
                 gfx_dp_set_combine(cmd->words.w0, cmd->words.w1);
                 break;
+            }
             // G_SETPRIMCOLOR, G_CCMUX_PRIMITIVE, G_ACMUX_PRIMITIVE, is used by Goddard
             // G_CCMUX_TEXEL1, LOD_FRACTION is used in Bowser room 1
             case G_TEXRECT:
@@ -7758,6 +8639,7 @@ static void gfx_run_dl(Gfx* cmd) {
                 dsdx = C1(16, 16);
                 dtdy = C1(0, 16);
 #endif
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_RECT);
                 gfx_dp_texture_rectangle(ulx, uly, lrx, lry, tile, uls, ult, dsdx, dtdy, opcode == G_TEXRECTFLIP);
                 break;
             }
@@ -7770,12 +8652,16 @@ static void gfx_run_dl(Gfx* cmd) {
                 ++cmd;
                 ulx = (int32_t)(C0(0, 24) << 8) >> 8;
                 uly = (int32_t)(C1(0, 24) << 8) >> 8;
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_RECT);
                 gfx_dp_fill_rectangle(ulx, uly, lrx, lry);
                 break;
             }
 #else
+            {
+                OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_RECT);
                 gfx_dp_fill_rectangle(C1(12, 12), C1(0, 12), C0(12, 12), C0(0, 12));
                 break;
+            }
 #endif
             case G_SETSCISSOR:
                 gfx_dp_set_scissor(C1(24, 2), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
@@ -7795,7 +8681,7 @@ static void gfx_run_dl(Gfx* cmd) {
 static void gfx_sp_reset() {
     sPendingShadowMask = NULL;
     gfx_set_fog_projection(NULL);
-#if defined(TARGET_PSP) && defined(F3DEX_GBI_2) && OOT_PSP_NATIVE_MESH_ENTRIES > 0
+#if GFX_PSP_GE && defined(F3DEX_GBI_2) && OOT_PSP_NATIVE_MESH_ENTRIES > 0
     /* Preserve the renderer's cross-run slot semantics before resetting RSP state. */
     gfx_native_materialize(UINT64_MAX);
 #endif
@@ -7808,7 +8694,7 @@ static void gfx_sp_reset() {
     sHudViewportFullscreen = true;
     gfx_update_screen_metrics();
     memset(rsp.segments, 0, sizeof(rsp.segments));
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
 #if OOT_PSP_GFX_DIAGNOSTICS
     memset(rsp.segment_cmd, 0, sizeof(rsp.segment_cmd));
     memset(&sCurrentCmd, 0, sizeof(sCurrentCmd));
@@ -7906,8 +8792,9 @@ struct GfxRenderingAPI *gfx_get_current_rendering_api(void) {
 }
 
 void gfx_start_frame(void) {
+    OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_FRAME);
     //sceIoWrite(1, "----START FRAME!\n", 18);
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     /* The previous tick's GE/presentation waits ran on the video thread while
      * game logic built this display list. Fence before recycling render data. */
     OotPspVideoThread_Wait();
@@ -7939,8 +8826,18 @@ void gfx_start_frame(void) {
     gfx_wapi->handle_events();
 }
 
+/* Interpret one display list into the open GU list. Allegrex starts and
+ * finishes the frame around it (gfx_run); with PSP_ME_RENDER this body runs
+ * on the Media Engine (oot_psp_me_render.c). */
+void gfx_run_body(void* commands) {
+    OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_DL);
+    gfx_run_dl((Gfx*)commands);
+    gfx_flush();
+}
+
 void gfx_run(Gfx *commands) {
-#if defined(TARGET_PSP) && defined(OOTDEBUG)
+    OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_FRAME);
+#if GFX_PSP_GE && defined(OOTDEBUG)
     uint64_t displayListStartUsec;
     uint64_t displayListEndUsec;
     uint64_t submitEndUsec;
@@ -7956,6 +8853,9 @@ void gfx_run(Gfx *commands) {
     }
     dropped_frame = false;
     gfx_rapi->start_frame();
+#if defined(TARGET_PSP)
+    sFullDisplay = gfx_scegu_uses_full_display();
+#endif
     /* The GU backend invalidates its texture binding at frame start because callback rendering may have changed
      * it. Mirror that here so the first material rebinds once, while later materials can use the cross-draw
      * binding cache. */
@@ -7963,17 +8863,16 @@ void gfx_run(Gfx *commands) {
     rendering_state.bound_texture_tile = -1;
     gfx_mark_tri_pipeline_dirty();
     sUploadedProjectionValid = false;
-#if defined(TARGET_PSP) && defined(OOTDEBUG)
+#if GFX_PSP_GE && defined(OOTDEBUG)
     displayListStartUsec = OotPspPerformance_Now();
 #endif
-    gfx_run_dl(commands);
-    gfx_flush();
-#if defined(TARGET_PSP) && defined(OOTDEBUG)
+    OotPspMeRender_ExecuteBody(commands);
+#if GFX_PSP_GE && defined(OOTDEBUG)
     displayListEndUsec = OotPspPerformance_Now();
 #endif
     gfx_rapi->end_frame();
     gfx_wapi->swap_buffers_begin();
-#if defined(TARGET_PSP) && defined(OOTDEBUG)
+#if GFX_PSP_GE && defined(OOTDEBUG)
     submitEndUsec = OotPspPerformance_Now();
     OotPspPerformance_RecordGfx(
         displayListEndUsec - displayListStartUsec, submitEndUsec - displayListEndUsec, sPerformanceCommandCount,
@@ -7987,7 +8886,8 @@ void gfx_run(Gfx *commands) {
 }
 
 void gfx_end_frame(void) {
-    
+    OOT_PSP_ZONE(OOT_PSP_ZONE_RENDER_FRAME);
+    OotPspZoneProfile_FrameRendered();
     //sceIoWrite(1, "----END FRAME!\n", 16);
     if (!dropped_frame) {
         gfx_rapi->finish_render();
@@ -7997,7 +8897,7 @@ void gfx_end_frame(void) {
 }
 
 void gfx_invalidate_render_state(void) {
-#if defined(TARGET_PSP)
+#if GFX_PSP_GE
     OotPspVideoThread_Wait();
 #endif
     gfx_flush();
@@ -8023,6 +8923,9 @@ void gfx_render_callback_frame(void (*draw_callback)(void *arg), void *arg) {
 
     dropped_frame = false;
     gfx_rapi->start_frame();
+#if defined(TARGET_PSP)
+    sFullDisplay = gfx_scegu_uses_full_display();
+#endif
     sUploadedProjectionValid = false;
 
     if (draw_callback != NULL) {

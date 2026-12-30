@@ -252,10 +252,16 @@ static void MmPspGfx_ApplyMotionBlur(uint8_t alpha, bool resetHistory) {
     MmPspGfx_DrawMotionBlurHistory(alpha);
 }
 
+static void MmPspGfx_MotionBlurService(void* data) {
+    const GfxSceguVisMonoArgs* args = data;
+    MmPspGfx_ApplyMotionBlur(args->alpha, (args->envB & MM_PSP_MOTION_BLUR_RESET) != 0);
+}
+
 void gfx_scegu_apply_vismono(uint8_t primR, uint8_t primG, uint8_t primB, uint8_t alpha,
                              uint8_t envR, uint8_t envG, uint8_t envB) {
     if (MmPspGfx_IsMotionBlurCommand(primR, primG, primB, envR, envG)) {
-        MmPspGfx_ApplyMotionBlur(alpha, (envB & MM_PSP_MOTION_BLUR_RESET) != 0);
+        GfxSceguVisMonoArgs args = { primR, primG, primB, alpha, envR, envG, envB };
+        OotPspMeRender_CallMain(MmPspGfx_MotionBlurService, &args, sizeof(args));
         return;
     }
 

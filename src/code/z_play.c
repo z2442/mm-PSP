@@ -1516,11 +1516,18 @@ SkipPostWorldDraw:
 
     if ((this->view.unk164 != 0) && !gDbgCamEnabled) {
         Camera_Update(GET_ACTIVE_CAM(this));
+#if PLATFORM_PSP
+        /* Aiming cameras replace the early view after drawing the player. */
+        OotPspFrameInterpolation_SetWorldScope(this->pauseCtx.state == 0 && this->transitionMode == TRANS_MODE_OFF);
+#endif
         View_UpdateViewingMatrix(&this->view);
         this->view.unk164 = 0;
         if ((this->skyboxId != SKYBOX_NONE) && !this->envCtx.skyboxDisabled) {
             Skybox_UpdateMatrix(&this->skyboxCtx, this->view.eye.x, this->view.eye.y, this->view.eye.z);
         }
+#if PLATFORM_PSP
+        OotPspFrameInterpolation_SetWorldScope(0);
+#endif
     }
 
     if (!sp25B) {

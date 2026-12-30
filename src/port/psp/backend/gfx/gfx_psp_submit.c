@@ -2,11 +2,13 @@
  * Copyright (c) 2005 Jesper Svennevid. BSD license: docs/PSPSDK-LICENSE.txt.
  */
 #include "gfx_psp_submit.h"
+#include "gfx_psp_me_tex.h"
 
 #include <stdint.h>
 #include <pspge.h>
 #include <pspgu.h>
 #include <pspkernel.h>
+#include "oot_psp_me_render_tu.h"
 
 /* PSPSDK's GuDisplayList prefix (src/gu/guInternal.h). Only the live command
  * cursor is accessed; the SDK still owns contexts, object stacks and finishes.
@@ -30,12 +32,32 @@ extern int ge_list_executed[2];
 
 static unsigned char sVertexArena[GFX_PSP_VERTEX_ARENA_BYTES] __attribute__((aligned(64)));
 static size_t sVertexArenaUsed;
+/* Arena bytes below this offset have been written back to RAM. The arena is a
+ * bump allocator, so every unpublished upload lies in [published, used). */
+static size_t sVertexArenaPublished;
+/* An open reservation is a batch the renderer is still writing in place:
+ * [start, end) is held at its maximum size until commit trims it. */
+static int sReserveOpen;
+static size_t sReserveStart;
+static size_t sReserveEnd;
 static unsigned int sPendingDraws;
 static unsigned int sPendingTriangles;
+/* Highest address handed to sceGeListUpdateStallAddr by the batch path. */
+static unsigned int* sPublishedStall;
 
 void gfx_psp_submit_reset(void) {
-    sVertexArenaUsed = 0;
+    if (sReserveOpen) {
+        /* The GE is idle, so everything else is dead, but the open batch is
+         * still being written. Keep its region; reclaim the rest next time. */
+        sVertexArenaUsed = sReserveEnd;
+        sVertexArenaPublished = sReserveStart;
+    } else {
+        sVertexArenaUsed = 0;
+        sVertexArenaPublished = 0;
+    }
     sPendingDraws = sPendingTriangles = 0;
+    sPublishedStall = NULL;
+    gfx_psp_me_tex_list_reset();
 }
 
 void* gfx_psp_submit_alloc_vertices(size_t bytes) {
@@ -54,10 +76,77 @@ void* gfx_psp_submit_alloc_vertices(size_t bytes) {
     return result;
 }
 
-void gfx_psp_submit_writeback_vertices(const void* vertices, size_t bytes) {
-    /* Allocations never share a cache line. Publish the entire upload before
-     * its PRIM is appended: font/SDK calls may also advance the GE cursor. */
-    sceKernelDcacheWritebackRange(vertices, (bytes + 63U) & ~(size_t)63U);
+static void gfx_psp_submit_writeback_vertices(void);
+
+void gfx_psp_submit_publish_vertices(void) {
+    /* Every caller is about to let the GE run to the end of the list, past
+     * any queued Media Engine texture transfer. */
+    gfx_psp_me_tex_drain();
+    gfx_psp_submit_writeback_vertices();
+}
+
+static void gfx_psp_submit_writeback_vertices(void) {
+    /* The GE executes only up to the stall address, so uploads need to reach
+     * RAM just before a stall update, not when each one is written. One
+     * writeback per publication replaces a kernel call per draw. Allocations
+     * are 64-byte aligned, so the range covers whole cache lines. */
+    if (sReserveOpen) {
+        /* No draw can reference an uncommitted batch, and it is still being
+         * written. Publish around it and keep `published` at its start, so
+         * the batch is written back after commit, in its final state. */
+        if (sReserveStart > sVertexArenaPublished) {
+            sceKernelDcacheWritebackRange(sVertexArena + sVertexArenaPublished,
+                                          sReserveStart - sVertexArenaPublished);
+            sVertexArenaPublished = sReserveStart;
+        }
+        if (sVertexArenaUsed > sReserveEnd) {
+            sceKernelDcacheWritebackRange(sVertexArena + sReserveEnd, sVertexArenaUsed - sReserveEnd);
+        }
+        return;
+    }
+    if (sVertexArenaUsed > sVertexArenaPublished) {
+        sceKernelDcacheWritebackRange(sVertexArena + sVertexArenaPublished,
+                                      sVertexArenaUsed - sVertexArenaPublished);
+        sVertexArenaPublished = sVertexArenaUsed;
+    }
+}
+
+void gfx_psp_submit_commit_vertices(size_t bytes) {
+    size_t aligned;
+
+    if (!sReserveOpen) {
+        return;
+    }
+    sReserveOpen = 0;
+    aligned = (bytes + 63U) & ~(size_t)63U;
+    if (aligned > sReserveEnd - sReserveStart) {
+        aligned = sReserveEnd - sReserveStart;
+    }
+    /* Trim only if nothing was allocated after the reservation. Otherwise
+     * the unused tail stays allocated until the next reset. */
+    if (sVertexArenaUsed == sReserveEnd) {
+        sVertexArenaUsed = sReserveStart + aligned;
+    }
+}
+
+void* gfx_psp_submit_reserve_vertices(size_t maxBytes) {
+    unsigned char* result;
+
+    /* An abandoned reservation holds no queued draw; release it. */
+    gfx_psp_submit_commit_vertices(0);
+    result = gfx_psp_submit_alloc_vertices(maxBytes);
+    if (result == NULL) {
+        return NULL;
+    }
+    sReserveOpen = 1;
+    sReserveStart = (size_t)(result - sVertexArena);
+    sReserveEnd = sVertexArenaUsed;
+    return result;
+}
+
+int gfx_psp_submit_finish(void) {
+    gfx_psp_submit_publish_vertices();
+    return sceGuFinish();
 }
 
 void* gfx_psp_submit_get_memory(int bytes) {
@@ -119,11 +208,53 @@ void gfx_psp_submit_draw_array(int primitive, int format, int count, const void*
 
     sPendingDraws++;
     sPendingTriangles += TriangleCount(primitive, count);
+    /* A screen-sized sprite counts as just two triangles. Give the GE
+     * those draws early on the ME, where the driver coalesces mailbox
+     * updates. Allegrex submissions still batch the kernel calls. */
+    const int publishSprite = primitive == GU_SPRITES && OotPspMeRender_OnMe();
     if (gu_object_stack_depth == 0 &&
-        (sPendingDraws >= GFX_PSP_GE_BATCH_DRAWS || sPendingTriangles >= GFX_PSP_GE_BATCH_TRIANGLES)) {
-        sceGeListUpdateStallAddr(ge_list_executed[0], cursor);
-        sPendingDraws = sPendingTriangles = 0;
+        (publishSprite || sPendingDraws >= GFX_PSP_GE_BATCH_DRAWS ||
+         sPendingTriangles >= GFX_PSP_GE_BATCH_TRIANGLES)) {
+        /* Stop short of a texture transfer whose ME job is still running; the
+         * pending counts carry over until a later draw or the finish. */
+        unsigned int* limit = gfx_psp_me_tex_stall_limit(cursor);
+
+        gfx_psp_submit_writeback_vertices();
+        if (limit > sPublishedStall) {
+            sceGeListUpdateStallAddr(ge_list_executed[0], limit);
+            sPublishedStall = limit;
+        }
+        if (limit == cursor) {
+            sPendingDraws = sPendingTriangles = 0;
+        }
     }
     /* SDK sceGuFinish publishes any tail below the thresholds before sync.
      * Object scopes retain the SDK's own publication on sceGuEndObject. */
+}
+
+void gfx_psp_submit_emit_copy(const void* src, void* dst, size_t size) {
+    /* A contiguous copy as rows of 16-bit pixels. Texture storage is a
+     * multiple of 16 bytes; rows are at most 1024 bytes (512 pixels) and the
+     * buffer width a multiple of 8 pixels. */
+    size_t rowBytes = 1024;
+    const unsigned char* from = src;
+    unsigned char* to = dst;
+    size_t rows;
+
+    while (rowBytes > 16 && (size % rowBytes) != 0) {
+        rowBytes >>= 1;
+    }
+    rows = size / rowBytes;
+    sceGuTexSync();
+    while (rows != 0) {
+        const size_t count = rows > 512 ? 512 : rows;
+        const int widthPixels = (int)(rowBytes / 2);
+
+        sceGuCopyImage(GU_PSM_4444, 0, 0, widthPixels, (int)count, widthPixels, (void*)from, 0, 0, widthPixels, to);
+        from += count * rowBytes;
+        to += count * rowBytes;
+        rows -= count;
+    }
+    sceGuTexSync();
+    sceGuTexFlush();
 }

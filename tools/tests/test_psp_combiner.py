@@ -34,6 +34,7 @@ def harness():
 #include <math.h>
 #include "gfx_cc.h"
 #define TARGET_PSP 1
+#define GFX_PSP_GE 1
 #define GFX_DL_HANDLER
 ''' + macros + r'''
 struct RGBA { uint8_t r,g,b,a; };
@@ -53,10 +54,10 @@ static void gfx_mark_tri_pipeline_dirty(void) {}
 static uint32_t sTextureCacheFrameSerial=1, sourceSerial=1;
 static struct {uint32_t bound_texture_id;} rendering_state;
 typedef int GfxTextureSwapState;
-static uint32_t uploads, nextId, dimensionQueries;
+static uint32_t uploads, nextId, dimensionQueries, sourceReads, uploadedFormat;
 static bool runtimeSource;
 static struct RGBA uploaded[128*128], texturePixels[128][128*128];
-static uint32_t textureSizes[128], selectedId;
+static uint32_t textureSizes[128], textureFormats[128], selectedId;
 static uint8_t pixels[2][64*64*2];
 static void gfx_material_texture_reset(void);
 static void gfx_flush(void) {}
@@ -65,16 +66,21 @@ static int texman_vram_space_available(uint32_t bytes) {return 1;}
 static int texman_texture_slot_available(void) {return 1;}
 static uint32_t new_texture(void) {assert(nextId<127); return ++nextId;}
 static void select_texture(int slot, uint32_t id) {
- selectedId=id; memcpy(uploaded,texturePixels[id],textureSizes[id]);
+ selectedId=id; uploadedFormat=textureFormats[id]; memcpy(uploaded,texturePixels[id],textureSizes[id]);
 }
 static void upload_texture(const uint8_t* data, uint32_t w, uint32_t h, uint32_t fmt) {
- assert(w<=128 && h<=128); memcpy(uploaded,data,w*h*4); uploads++;
- memcpy(texturePixels[selectedId],data,w*h*4); textureSizes[selectedId]=w*h*4;
+ assert(w<=128 && h<=128); uploads++; uploadedFormat=fmt;
+ if (fmt==5) {
+  for (uint32_t i=0;i<w*h;i++) uploaded[i]=(struct RGBA){data[i],data[i],data[i],data[i]};
+ } else { assert(fmt==3); memcpy(uploaded,data,w*h*4); }
+ memcpy(texturePixels[selectedId],uploaded,w*h*4); textureSizes[selectedId]=w*h*4;
+ textureFormats[selectedId]=fmt;
 }
 static struct {uint32_t(*new_texture)(void); void(*select_texture)(int,uint32_t);
  void(*upload_texture)(const uint8_t*,uint32_t,uint32_t,uint32_t);
 } api={new_texture,select_texture,upload_texture}, *gfx_rapi=&api;
 #define GU_PSM_8888 3
+#define GU_PSM_T8 5
 #define SCALE_5_8(v) (((v)*255)/31)
 static TextureTileState* gfx_get_texture_tile(int i) {return &rdp.texture_tile[i];}
 ''' + dimensions + r'''
@@ -88,6 +94,7 @@ static GfxTextureSwapState gfx_texture_source_swap_state(const void* p,uint32_t 
 static bool gfx_validate_texture_source(int i,const char* ctx) {return true;}
 static uint32_t gfx_texture_row_bytes(uint32_t width,uint32_t siz) {return (width<<siz)/2;}
 static const uint8_t* gfx_texture_row(int i,uint32_t y,uint32_t fallback) {
+ sourceReads++;
  return rdp.loaded_texture[i].addr+y*(rdp.loaded_texture[i].row_stride_bytes ? rdp.loaded_texture[i].row_stride_bytes : fallback);
 }
 static uint8_t gfx_read_texture_source_u8(const uint8_t* p,uint32_t x,GfxTextureSwapState* s) {return p[x];}
@@ -304,6 +311,94 @@ for (int frame=0;frame<64;frame++) {
  }
 }
 assert(nextId==1); // Crossing zero changes phase, not texture dimensions or allocation.
+''')
+
+    def test_fountain_scroll_phases(self):
+        self.compile_run('''
+setup();
+int blend[16]={2,1,14,1, 2,1,6,1, 0,31,4,31, 0,7,3,7};
+combine(blend);
+rdp.other_mode_h |= G_TF_BILERP;
+static struct RGBA expected[3][64][128*64];
+uint32_t warmReads=0;
+for (int frame=0;frame<192;frame++) {
+ sTextureCacheFrameSerial++;
+ for (int material=0;material<3;material++) {
+  bool water=material==2;
+  int height=water ? 32 : 64, phase=frame%(water ? 32 : 64);
+  rdp.prim_color.a=water ? 76 : 255;
+  rdp.prim_lod_frac=128;
+  for (int slot=0;slot<2;slot++) {
+   // Z2_YOUSEI_IZUMI's two mist scrolls and independently scrolling water.
+   int originS=water ? (slot ? frame : -frame)*4 : 0;
+   int originT=-frame*(material==0 ? 2 : (water ? 3 : 1))*4;
+   rdp.texture_tile[slot]=(TextureTileState){
+    .fmt=water ? G_IM_FMT_RGBA : G_IM_FMT_I,
+    .siz=water ? G_IM_SIZ_16b : G_IM_SIZ_8b,
+    .masks=5,.maskt=water ? 5 : 6,.shifts=slot ? 14 : 15,.shiftt=slot ? 15 : 14,
+    .uls=originS&4095,.ult=originT&4095,
+    .lrs=(originS+124)&4095,.lrt=(originT+(height-1)*4)&4095};
+   rdp.loaded_texture[slot].addr=pixels[water ? 1 : 0];
+   rdp.loaded_texture[slot].row_stride_bytes=water ? 64 : 32;
+  }
+  if (!frame) {
+   for (int y=0;y<64;y++) for (int x=0;x<32;x++) pixels[0][y*32+x]=(x*7+y*3)&255;
+   for (int y=0;y<32;y++) for (int x=0;x<32;x++) {
+    uint16_t color=(x<<11)|(y<<6)|(((x+y)&31)<<1)|1;
+    pixels[1][(y*32+x)*2]=color>>8; pixels[1][(y*32+x)*2+1]=color;
+   }
+  }
+  assert(prepare_material());
+  assert(sMaterialTexture->width==64 && sMaterialTexture->height==(water ? 64 : 128));
+  assert(uploadedFormat==(water ? GU_PSM_8888 : GU_PSM_T8));
+  uint32_t bytes=sMaterialTexture->width*sMaterialTexture->height*4;
+  if (frame<64) memcpy(expected[material][phase],uploaded,bytes);
+  else assert(!memcmp(expected[material][phase],uploaded,bytes));
+ }
+ if (frame==63) warmReads=sourceReads;
+ if (frame>=64) assert(sourceReads==warmReads); // No source decode/resampling after warmup.
+}
+assert(nextId==3); // Three GPU allocations, independent of animation length.
+assert(sMaterialPhaseOffset==MATERIAL_PHASE_CACHE_BYTES);
+uint32_t reads=sourceReads;
+sourceSerial++; // Reloading at the same address invalidates CPU phases too.
+sTextureCacheFrameSerial++;
+assert(prepare_material() && sourceReads>reads);
+reads=sourceReads;
+gfx_material_texture_reset();
+assert(prepare_material() && sourceReads>reads);
+''')
+
+    def test_material_phase_eviction_and_independent_alpha(self):
+        self.compile_run('''
+setup();
+int blend[16]={2,1,14,1, 2,1,6,1, 0,31,4,31, 0,7,3,7};
+combine(blend);
+memset(pixels[0],200,sizeof(pixels[0])); memset(pixels[1],200,sizeof(pixels[1]));
+rdp.prim_color.a=255;
+assert(prepare_material() && uploadedFormat==GU_PSM_T8);
+rdp.prim_color.a=80;
+sTextureCacheFrameSerial++;
+assert(prepare_material() && uploadedFormat==GU_PSM_8888);
+assert(uploaded[0].r==200 && uploaded[0].a==63);
+// Overwrite the circular arena repeatedly; no stale entry may survive overlap.
+gfx_material_texture_reset();
+static uint8_t snapshot[MATERIAL_PHASE_CACHE_BYTES];
+MaterialTextureKey keys[40];
+memset(keys,0,sizeof(keys));
+for (int phase=0;phase<120;phase++) {
+ int index=phase%40;
+ keys[index].lod=index;
+ memset(snapshot,index,65536);
+ gfx_material_phase_store(&keys[index],snapshot,65536,GU_PSM_8888);
+ for (int age=0;age<16;age++) {
+  if (phase<age) break;
+  int retained=(phase-age)%40;
+  MaterialPhaseEntry* p=gfx_material_phase_lookup(&keys[retained]);
+  assert(p && sMaterialPhasePixels[p->offset]==retained);
+ }
+ if (phase>=16) assert(!gfx_material_phase_lookup(&keys[(phase-16)%40]));
+}
 ''')
 
     def test_texture_formats_and_descending_alpha(self):

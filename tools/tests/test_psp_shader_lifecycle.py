@@ -28,6 +28,7 @@ start = frontend.index("    if (backend_state_dirty || prg != rendering_state.sh
 switch = frontend[start:frontend.index("    if (backend_state_dirty || alpha_blend", start)]
 code = r'''
 #include <assert.h>
+#define OotPspMeRender_OnMe() 0
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>

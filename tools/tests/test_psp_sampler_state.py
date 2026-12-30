@@ -23,6 +23,7 @@ code = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#define G_TEXTURE_IMAGE_FRAC 2
 #define G_TX_CLAMP 2
 #define G_TX_WRAP 0
 #define G_TX_NOMASK 0
@@ -34,7 +35,7 @@ static int active_texture_tile=0,wrapS,wrapT,minFilter,magFilter;
 static unsigned commands,flushes;
 static void sceGuTexFilter(int min,int mag) { commands++;minFilter=min;magFilter=mag; }
 static void sceGuTexWrap(int s,int t) { commands++;wrapS=s;wrapT=t; }
-typedef struct { bool linear_filter;uint32_t cms,cmt,masks,maskt; } TextureTileState;
+typedef struct { bool linear_filter;uint32_t cms,cmt,masks,maskt;uint16_t uls,ult,lrs,lrt; } TextureTileState;
 static TextureTileState cached[2];
 static struct { bool textures_changed[2]; TextureTileState tiles[2]; } rdp;
 static struct { TextureTileState* textures[2]; } rendering_state;
@@ -42,6 +43,7 @@ static TextureTileState* gfx_get_texture_tile(int tile) { return &rdp.tiles[tile
 static void gfx_flush(void) { flushes++; }
 static void import_texture(int tile) { (void)tile;assert(0); }
 '''
+code += function(source, 'gfx_texture_tile_span') + function(source, 'gfx_tile_sampler_mode')
 code += function(backend, 'gfx_cm_to_opengl')
 code += function(backend, 'gfx_scegu_apply_tmu_state')
 code += function(backend, 'gfx_scegu_set_sampler_parameters')
@@ -53,11 +55,14 @@ static void prepare(bool backend_state_dirty,bool material_texture,bool flame_te
 ''' + samplers + r'''
 }
 int main(void) {
-    cached[0]=(TextureTileState){true,G_TX_CLAMP,G_TX_CLAMP,5,5}; // Tree/horse shadow.
-    cached[1]=(TextureTileState){true,G_TX_WRAP,G_TX_CLAMP,5,6};  // Intro tree layer.
+    cached[0]=(TextureTileState){true,G_TX_CLAMP,G_TX_CLAMP,5,5,0,0,124,124}; // Tree/horse shadow.
+    cached[1]=(TextureTileState){true,G_TX_WRAP,G_TX_CLAMP,5,6,0,0,124,252};  // Intro tree layer.
     for (unsigned i=0;i<2;i++) { rendering_state.textures[i]=&cached[i];rdp.tiles[i]=cached[i]; }
     prepare(true,false,false,true);
     assert(wrapS==GU_CLAMP && wrapT==GU_CLAMP && minFilter==GU_LINEAR && magFilter==GU_LINEAR);
+    // A double-width span repeats even when its Q10.2 endpoints wrap.
+    assert(gfx_tile_sampler_mode(G_TX_CLAMP,5,4000,156)==G_TX_WRAP);
+    assert(gfx_tile_sampler_mode(G_TX_CLAMP,5,4000,28)==G_TX_CLAMP);
     unsigned before=commands;
     prepare(false,false,false,true);assert(commands==before);
     // Fused materials bypass rendering_state.textures and install repeating

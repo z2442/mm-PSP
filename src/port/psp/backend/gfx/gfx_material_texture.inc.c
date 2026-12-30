@@ -5,11 +5,12 @@
  * scrolling origins can be evaluated in a common texture domain. */
 #define MATERIAL_TEXTURE_LIMIT 128
 #define MATERIAL_TEXTURE_CACHE_SIZE 128
+#define MATERIAL_PHASE_CACHE_BYTES (1024 * 1024)
 
 typedef struct MaterialTextureKey {
     TextureTileState tile[2];
     const uint8_t* address[2];
-    uint32_t serial[2], stride[2], width[2], height[2];
+    uint32_t serial[2], stride[2], span[2], width[2], height[2];
     uint32_t alpha0, alpha1, colorMode;
     uint8_t nibble[2], primAlpha, envAlpha, lod, linear, mixSource;
 } MaterialTextureKey;
@@ -17,7 +18,7 @@ typedef struct MaterialTextureKey {
 typedef struct MaterialTextureEntry {
     MaterialTextureKey key;
     uint32_t textureId, lastUsed, lastUsedFrame;
-    uint32_t width, height;
+    uint32_t width, height, format;
     float scaleS, scaleT;
 } MaterialTextureEntry;
 
@@ -26,10 +27,50 @@ static MaterialTextureEntry* sMaterialTexture;
 static uint32_t sMaterialTextureClock;
 static struct RGBA sMaterialPixels[MATERIAL_TEXTURE_LIMIT * MATERIAL_TEXTURE_LIMIT] __attribute__((aligned(16)));
 
+/* Keep completed scroll phases in CPU memory while reusing a few synchronized
+ * GPU allocations. The fountain's 64 intensity phases and 32 water phases fit
+ * in 1 MiB; retaining them in VRAM would crowd out ordinary scene textures. */
+typedef struct MaterialPhaseEntry {
+    MaterialTextureKey key;
+    uint32_t offset, size, format;
+} MaterialPhaseEntry;
+static MaterialPhaseEntry sMaterialPhases[MATERIAL_TEXTURE_CACHE_SIZE];
+static uint8_t sMaterialPhasePixels[MATERIAL_PHASE_CACHE_BYTES] __attribute__((aligned(16)));
+static uint32_t sMaterialPhaseOffset, sMaterialPhaseNext;
+
 static void gfx_material_texture_reset(void) {
     memset(sMaterialTextures, 0, sizeof(sMaterialTextures));
     sMaterialTexture = NULL;
     sMaterialTextureClock = 0;
+    memset(sMaterialPhases, 0, sizeof(sMaterialPhases));
+    sMaterialPhaseOffset = sMaterialPhaseNext = 0;
+}
+
+static MaterialPhaseEntry* gfx_material_phase_lookup(const MaterialTextureKey* key) {
+    for (uint32_t i = 0; i < MATERIAL_TEXTURE_CACHE_SIZE; i++) {
+        MaterialPhaseEntry* phase = &sMaterialPhases[i];
+        if (phase->size && !memcmp(key, &phase->key, sizeof(*key))) return phase;
+    }
+    return NULL;
+}
+
+static void gfx_material_phase_store(const MaterialTextureKey* key, const uint8_t* pixels,
+                                      uint32_t size, uint32_t format) {
+    if (sMaterialPhaseOffset + size > MATERIAL_PHASE_CACHE_BYTES) sMaterialPhaseOffset = 0;
+    /* Invalidate every old phase overlapped by the circular pixel arena. */
+    for (uint32_t i = 0; i < MATERIAL_TEXTURE_CACHE_SIZE; i++) {
+        MaterialPhaseEntry* phase = &sMaterialPhases[i];
+        if (phase->offset < sMaterialPhaseOffset + size &&
+            phase->offset + phase->size > sMaterialPhaseOffset) phase->size = 0;
+    }
+    MaterialPhaseEntry* phase = &sMaterialPhases[sMaterialPhaseNext];
+    sMaterialPhaseNext = (sMaterialPhaseNext + 1) % MATERIAL_TEXTURE_CACHE_SIZE;
+    phase->key = *key;
+    phase->offset = sMaterialPhaseOffset;
+    phase->size = size;
+    phase->format = format;
+    memcpy(&sMaterialPhasePixels[sMaterialPhaseOffset], pixels, size);
+    sMaterialPhaseOffset += size;
 }
 
 static int gfx_material_wrap(int coordinate, int size, bool mirror) {
@@ -111,6 +152,7 @@ static uint8_t gfx_material_alpha(uint32_t equation, uint8_t a0, uint8_t a1, uin
 
 static bool gfx_prepare_material_texture(void) {
     MaterialTextureKey key = {0};
+    bool persistentSources = true;
     float scaleS = 1, scaleT = 1, width = 1, height = 1;
     uint32_t w0 = rdp.combine_w0, w1 = rdp.combine_w1;
     /* Reverse RGB interpolation needs an independent alpha equation. Only
@@ -181,10 +223,12 @@ static bool gfx_prepare_material_texture(void) {
         key.address[i] = rdp.loaded_texture[i].addr;
         key.stride[i] = rdp.loaded_texture[i].row_stride_bytes;
         key.nibble[i] = rdp.loaded_texture[i].source_nibble_offset;
-        key.serial[i] = OotPsp_GetExternalAssetRangeSerial(key.address[i], gfx_texture_source_span_size(i));
+        key.span[i] = gfx_texture_source_span_size(i);
+        key.serial[i] = OotPsp_GetExternalAssetRangeSerial(key.address[i], key.span[i]);
         /* RAM-generated textures may change without a DMA serial. */
-        if (!key.serial[i] && OotPsp_IsRuntimeByteRange(key.address[i], gfx_texture_source_span_size(i))) {
+        if (!key.serial[i] && OotPsp_IsRuntimeByteRange(key.address[i], key.span[i])) {
             key.serial[i] = sTextureCacheFrameSerial;
+            persistentSources = false;
         }
         scaleS = fmaxf(scaleS, gfx_texture_shift_scale(tile->shifts));
         scaleT = fmaxf(scaleT, gfx_texture_shift_scale(tile->shiftt));
@@ -205,8 +249,71 @@ static bool gfx_prepare_material_texture(void) {
             return true;
         }
     }
-    if (!gfx_validate_texture_source(0, "material-texture0") ||
-        !gfx_validate_texture_source(1, "material-texture1")) return false;
+    MaterialPhaseEntry* phase = persistentSources ? gfx_material_phase_lookup(&key) : NULL;
+    const uint8_t* pixels = (const uint8_t*)sMaterialPixels;
+    uint32_t format = GU_PSM_8888;
+    uint32_t pixelCount = (uint32_t)width * (uint32_t)height;
+    if (phase) {
+        pixels = &sMaterialPhasePixels[phase->offset];
+        format = phase->format;
+    } else {
+        if (!gfx_validate_texture_source(0, "material-texture0") ||
+            !gfx_validate_texture_source(1, "material-texture1")) return false;
+        GfxTextureSwapState swaps[2] = {
+            gfx_texture_source_swap_state(key.address[0], gfx_texture_source_span_size(0)),
+            gfx_texture_source_swap_state(key.address[1], gfx_texture_source_span_size(1))
+        };
+        for (int i = 0; i < 2; i++) {
+            for (uint32_t y = 0; y < key.height[i]; y++) {
+                for (uint32_t x = 0; x < key.width[i]; x++) {
+                    sMaterialSourcePixels[i][y * key.width[i] + x] =
+                        gfx_material_read_texel(i, x, y, &swaps[i], key.width[i], key.height[i]);
+                }
+            }
+            gfx_material_prepare_axis(sMaterialAxis[i][0], width,
+                key.tile[i].masks ? 1U << key.tile[i].masks : key.width[i], key.tile[i].cms & G_TX_MIRROR,
+                gfx_texture_shift_scale(key.tile[i].shifts) / scaleS, key.tile[i].uls * 0.25f, key.linear);
+            gfx_material_prepare_axis(sMaterialAxis[i][1], height,
+                key.tile[i].maskt ? 1U << key.tile[i].maskt : key.height[i], key.tile[i].cmt & G_TX_MIRROR,
+                gfx_texture_shift_scale(key.tile[i].shiftt) / scaleT, key.tile[i].ult * 0.25f, key.linear);
+        }
+        int factor = key.mixSource == G_CCMUX_ENV_ALPHA ? key.envAlpha : key.lod;
+        if (key.colorMode == 2) factor = 255 - factor;
+        for (uint32_t y = 0; y < (uint32_t)height; y++) {
+            for (uint32_t x = 0; x < (uint32_t)width; x++) {
+                struct RGBA samples[2];
+                for (int i = 0; i < 2; i++) {
+                    samples[i] = gfx_material_sample(i, x, y, key.width[i]);
+                }
+                struct RGBA* out = &sMaterialPixels[y * (uint32_t)width + x];
+                for (int channel = 0; channel < 3; channel++) {
+                    int a = ((uint8_t*)&samples[0])[channel], b = ((uint8_t*)&samples[1])[channel];
+                    ((uint8_t*)out)[channel] = key.colorMode == 0 ? gfx_color_mul_channel(a, b)
+                        : (a * (255 - factor) + b * factor + 127) / 255;
+                }
+                uint8_t alpha = gfx_material_alpha(key.alpha0, samples[0].a, samples[1].a, 0);
+                /* TEXEL0/TEXEL1 swap in the second RDP cycle. */
+                out->a = gfx_material_alpha(key.alpha1, samples[1].a, samples[0].a, alpha);
+            }
+        }
+        /* T8's intensity CLUT reproduces equal RGBA channels exactly. In
+         * particular, do not discard independently combined water opacity. */
+        if (key.tile[0].fmt == G_IM_FMT_I && key.tile[1].fmt == G_IM_FMT_I) {
+            format = GU_PSM_T8;
+            for (uint32_t i = 0; i < pixelCount; i++) {
+                const struct RGBA* p = &sMaterialPixels[i];
+                if (p->r != p->g || p->r != p->b || p->r != p->a) {
+                    format = GU_PSM_8888;
+                    break;
+                }
+            }
+            if (format == GU_PSM_T8) {
+                for (uint32_t i = 0; i < pixelCount; i++) ((uint8_t*)sMaterialPixels)[i] = sMaterialPixels[i].r;
+            }
+        }
+    }
+    uint32_t pixelBytes = pixelCount * (format == GU_PSM_T8 ? 1 : 4);
+    uint32_t uploadBytes = (((uint32_t)width * (format == GU_PSM_T8 ? 1 : 4) + 15) & ~15U) * (uint32_t)height;
     gfx_flush();
     /* Frames are synchronized before reuse. Never rewrite an allocation
      * already referenced in this frame, even if its CPU cache entry is old. */
@@ -215,11 +322,12 @@ static bool gfx_prepare_material_texture(void) {
         MaterialTextureEntry* candidate = &sMaterialTextures[i];
         if (candidate->textureId && candidate->lastUsedFrame != sTextureCacheFrameSerial &&
             candidate->width == (uint32_t)width && candidate->height == (uint32_t)height &&
+            candidate->format == format &&
             candidate->key.address[0] == key.address[0] && candidate->key.address[1] == key.address[1] &&
             (!entry || candidate->lastUsed < entry->lastUsed)) entry = candidate;
     }
     if (!entry) {
-        if (!texman_vram_space_available((uint32_t)(width * height * 4)) || !texman_texture_slot_available()) {
+        if (!texman_vram_space_available(uploadBytes) || !texman_texture_slot_available()) {
             gfx_texture_cache_clear();
         }
         entry = &sMaterialTextures[0];
@@ -229,50 +337,15 @@ static bool gfx_prepare_material_texture(void) {
         }
         entry->textureId = gfx_rapi->new_texture();
     }
-    GfxTextureSwapState swaps[2] = {
-        gfx_texture_source_swap_state(key.address[0], gfx_texture_source_span_size(0)),
-        gfx_texture_source_swap_state(key.address[1], gfx_texture_source_span_size(1))
-    };
-    for (int i = 0; i < 2; i++) {
-        for (uint32_t y = 0; y < key.height[i]; y++) {
-            for (uint32_t x = 0; x < key.width[i]; x++) {
-                sMaterialSourcePixels[i][y * key.width[i] + x] =
-                    gfx_material_read_texel(i, x, y, &swaps[i], key.width[i], key.height[i]);
-            }
-        }
-        gfx_material_prepare_axis(sMaterialAxis[i][0], width,
-            key.tile[i].masks ? 1U << key.tile[i].masks : key.width[i], key.tile[i].cms & G_TX_MIRROR,
-            gfx_texture_shift_scale(key.tile[i].shifts) / scaleS, key.tile[i].uls * 0.25f, key.linear);
-        gfx_material_prepare_axis(sMaterialAxis[i][1], height,
-            key.tile[i].maskt ? 1U << key.tile[i].maskt : key.height[i], key.tile[i].cmt & G_TX_MIRROR,
-            gfx_texture_shift_scale(key.tile[i].shiftt) / scaleT, key.tile[i].ult * 0.25f, key.linear);
-    }
-    int factor = key.mixSource == G_CCMUX_ENV_ALPHA ? key.envAlpha : key.lod;
-    if (key.colorMode == 2) factor = 255 - factor;
-    for (uint32_t y = 0; y < (uint32_t)height; y++) {
-        for (uint32_t x = 0; x < (uint32_t)width; x++) {
-            struct RGBA samples[2];
-            for (int i = 0; i < 2; i++) {
-                samples[i] = gfx_material_sample(i, x, y, key.width[i]);
-            }
-            struct RGBA* out = &sMaterialPixels[y * (uint32_t)width + x];
-            for (int channel = 0; channel < 3; channel++) {
-                int a = ((uint8_t*)&samples[0])[channel], b = ((uint8_t*)&samples[1])[channel];
-                ((uint8_t*)out)[channel] = key.colorMode == 0 ? gfx_color_mul_channel(a, b)
-                    : (a * (255 - factor) + b * factor + 127) / 255;
-            }
-            uint8_t alpha = gfx_material_alpha(key.alpha0, samples[0].a, samples[1].a, 0);
-            /* TEXEL0/TEXEL1 swap in the second RDP cycle. */
-            out->a = gfx_material_alpha(key.alpha1, samples[1].a, samples[0].a, alpha);
-        }
-    }
     entry->lastUsed = ++sMaterialTextureClock;
     entry->lastUsedFrame = sTextureCacheFrameSerial;
     gfx_rapi->select_texture(0, entry->textureId);
-    gfx_rapi->upload_texture((const uint8_t*)sMaterialPixels, width, height, GU_PSM_8888);
+    gfx_rapi->upload_texture(pixels, width, height, format);
+    if (!phase && persistentSources) gfx_material_phase_store(&key, pixels, pixelBytes, format);
     entry->key = key;
     entry->width = width;
     entry->height = height;
+    entry->format = format;
     entry->scaleS = scaleS;
     entry->scaleT = scaleT;
     sMaterialTexture = entry;

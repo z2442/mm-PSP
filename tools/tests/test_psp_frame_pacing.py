@@ -11,6 +11,7 @@ source = (ROOT/'src/port/psp/mm_psp_scheduler.c').read_text()
 source = re.sub(r'^#include [^\n]+\n', '', source, flags=re.M)
 stubs = r'''
 #include <assert.h>
+#define OOT_PSP_ZONE(zone) ((void)0) /* Release builds compile zones out. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,7 +29,7 @@ static Scheduler gScheduler;
 #define M_GFXTASK 1
 #define ARRAY_COUNT(a) (sizeof(a)/sizeof((a)[0]))
 static u32 now,renderCost;
-static int fps=20, sample=1, queued, completed, swapped, rendered;
+static int vsync, fps=20, sample=1, queued, completed, swapped, rendered;
 static OSScTask* pending;
 static u32 renderTimes[512];
 static float fraction, renderFractions[512];
@@ -43,9 +44,37 @@ static void osSendMesg(void* q, OSMesg message, int flags) { (void)q;(void)messa
 static void osCreateMesgQueue(void* q, void* data, int count) { (void)q;(void)data;(void)count; }
 static void osViSwapBuffer(void* buffer) { (void)buffer;swapped++; }
 static void OotPspRenderer_Init(void) {}
+static int OotPspVideo_IsVSyncEnabled(void) { return vsync; }
 static int OotPspVideo_GetFrameRate(void) { return fps; }
 static int OotPspFrameInterpolation_HasSample(void) { return sample; }
 static void OotPspFrameInterpolation_SetFraction(float value) { fraction=value; }
+static void OotTexture_AnimateTextures(unsigned pass, unsigned passes) {
+    assert(fraction == (float)pass / passes);
+}
+#define M_AUDTASK 2
+#define NUM_SEGMENTS 16
+static uintptr_t gSegments[NUM_SEGMENTS];
+static int async;
+typedef struct { uintptr_t segments[16]; unsigned interpolationCurrent, interpolationPrevious;
+                 int interpolationValid; } OotPspMeRenderTaskState;
+static OotPspMeRenderTaskState saved;
+static void* deferred;
+static int OotPspMeRender_Enqueue(void* task, const OotPspMeRenderTaskState* state) {
+    if (!async) return 0;
+    assert(!deferred);
+    deferred=task;
+    saved=*state;
+    return 1;
+}
+static void OotPspMeRender_WaitIdle(void) {}
+static const uintptr_t* boundSegments;
+static void OotPspRenderer_SetTaskSegments(const uintptr_t* segments) { boundSegments=segments; }
+static void OotPspFrameInterpolation_CaptureRender(unsigned* current, unsigned* previous, int* valid) {
+    *current=1;*previous=0;*valid=OotPspFrameInterpolation_HasSample();
+}
+static void OotPspFrameInterpolation_BindRender(unsigned current, unsigned previous, int valid) {
+    (void)current;(void)previous;(void)valid;
+}
 static void OotPspRenderer_RenderTask(const OSTask* task) {
     (void)task;
     renderTimes[rendered]=now; renderFractions[rendered++]=fraction; now+=renderCost;
@@ -80,6 +109,14 @@ int main(void) {
     // Disabled history (pause/UI) keeps its task cadence without redundant replays.
     reset(60,0,1000); fb.updateRate=3; sample=0; submit(); submit();
     assert(rendered==2 && renderTimes[1]==50000);
+    // With VSync the video worker owns replay pacing. This renderer stub
+    // has no swap fence, so only rendering time should elapse here.
+    reset(60,0,3000); vsync=1; sample=0; submit(); submit();
+    assert(renderTimes[1]==50000);
+    sample=1; submit();
+    assert(rendered==5 && completed==3 && renderTimes[2]==53000 && renderTimes[4]==59000);
+    vsync=0; submit();
+    assert(renderTimes[5]==62000 && renderTimes[6]==78666);
     // Non-presenting tasks neither wait nor advance the presentation clock.
     reset(60,0,1000); task.flags=0; submit(); submit();
     assert(rendered==2 && renderTimes[1]==1000 && swapped==0 && completed==2);
@@ -88,19 +125,33 @@ int main(void) {
     task.list.t.type=2; submit(); assert(rendered==2 && completed==3); task.list.t.type=M_GFXTASK;
     // Over-budget rendering never accumulates debt or changes the update rate.
     reset(60,0,25000); submit(); submit();
-    assert(rendered==6 && completed==2 && fb.updateRate==3);
-    for (int i=0;i<6;i++) assert(renderTimes[i]==25000U*i);
+    assert(rendered==5 && completed==2 && fb.updateRate==3);
+    for (int i=0;i<5;i++) assert(renderTimes[i]==25000U*i);
+    assert(renderFractions[2]==1 && renderFractions[3]==2.0f/3 && renderFractions[4]==1);
+    vsync=1; reset(60,0,25000); submit(); submit();
+    assert(rendered==5 && completed==2 && renderFractions[4]==1);
+    vsync=0;
     // Signed timestamp deltas remain correct across the 32-bit timer wrap.
     reset(60,UINT32_MAX-10000,1000); u32 origin=now; submit(); submit();
     assert((u32)(renderTimes[5]-origin)==83333);
     // A HOME/menu stall rebases deadlines, without executing catch-up ticks.
     now+=1000000; int before=rendered; submit();
-    assert(rendered==before+3 && (u32)(renderTimes[before+1]-renderTimes[before])==16666);
+    assert(rendered==before+1 && renderFractions[before]==1);
     // Wake can cross the signed 32-bit comparison window. Reset the old
     // deadline explicitly so sleep never becomes a long pacing delay.
     now+=0x90000000U;before=rendered;u32 wakeTime=now;
     SchedPsp_ResetGfxPacing();submit();
     assert(renderTimes[before]==wakeTime && renderTimes[before+1]-wakeTime==16666);
+    // A queued frame uses the submission snapshot while the next tick runs.
+    reset(60,0,1000);
+    async=1;gSegments[6]=42;submit();
+    assert(!completed && !rendered && deferred==&task);
+    sample=0;gSegments[6]=99;
+    OSScTask audio={.list={{M_AUDTASK}},.msgQ=(void*)1};
+    pending=&audio;queued=1;Sched_SendNotifyMsg(&scheduler);
+    assert(completed==1 && !rendered);
+    SchedPsp_ProcessQueuedTask(deferred,&saved);
+    assert(boundSegments[6]==42 && rendered==3 && completed==2 && swapped==1);
     puts("Frame pacing: 20/60 Hz, task cadence, completion, overruns, timer wrap and UI fallback passed");
 }
 '''

@@ -15,6 +15,12 @@
 #undef DEFINE_TRANSITION
 #undef DEFINE_TRANSITION_INTERNAL
 
+#if PLATFORM_PSP
+// The PSP executable already contains the transition profiles and code.
+// Loading the ROM overlays would run the N64 relocator on PSP addresses.
+#define DEFINE_TRANSITION(_enumValue, structName, _instanceName, name) \
+    DEFINE_TRANSITION_INTERNAL(_enumValue, structName, _instanceName)
+#else
 #define DEFINE_TRANSITION(_enumValue, structName, _instanceName, name) \
     {                                                                  \
         { 0, 0 },                                                      \
@@ -24,6 +30,7 @@
         &structName##_Profile,                                         \
         sizeof(structName),                                            \
     },
+#endif
 
 #define DEFINE_TRANSITION_INTERNAL(_enumValue, structName, _instanceName) \
     { { 0, 0 }, NULL, NULL, 0, 0, &structName##_Profile, sizeof(structName) },

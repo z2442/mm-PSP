@@ -1,3 +1,6 @@
+#if PLATFORM_PSP
+#include "oot_texture_animation.h"
+#endif
 #include "gfx.h"
 
 #include "global.h"
@@ -1367,6 +1370,9 @@ Gfx* Gfx_BranchTexScroll(Gfx** gfxP, u32 x, u32 y, s32 width, s32 height) {
 
     gDPTileSync(&gfx[0]);
     gDPSetTileSize(&gfx[1], 0, x, y, (x + ((width - 1) << 2)), (y + ((height - 1) << 2)));
+#if PLATFORM_PSP
+    OotTexture_RecordScroll(&gfx[1], 4096);
+#endif
     gSPEndDisplayList(&gfx[2]);
 
     return gfx;
@@ -1388,6 +1394,9 @@ Gfx* Gfx_TexScroll(GraphicsContext* gfxCtx, u32 x, u32 y, s32 width, s32 height)
 
     gDPTileSync(&gfx[0]);
     gDPSetTileSize(&gfx[1], 0, x, y, (x + ((width - 1) << 2)), (y + ((height - 1) << 2)));
+#if PLATFORM_PSP
+    OotTexture_RecordScroll(&gfx[1], 2048);
+#endif
     gSPEndDisplayList(&gfx[2]);
 
     return gfx;
@@ -1404,8 +1413,14 @@ Gfx* Gfx_TwoTexScroll(GraphicsContext* gfxCtx, s32 tile1, u32 x1, u32 y1, s32 wi
 
     gDPTileSync(&gfx[0]);
     gDPSetTileSize(&gfx[1], tile1, x1, y1, (x1 + ((width1 - 1) << 2)), (y1 + ((height1 - 1) << 2)));
+#if PLATFORM_PSP
+    OotTexture_RecordScroll(&gfx[1], 2048);
+#endif
     gDPTileSync(&gfx[2]);
     gDPSetTileSize(&gfx[3], tile2, x2, y2, (x2 + ((width2 - 1) << 2)), (y2 + ((height2 - 1) << 2)));
+#if PLATFORM_PSP
+    OotTexture_RecordScroll(&gfx[3], 2048);
+#endif
     gSPEndDisplayList(&gfx[4]);
 
     return gfx;
@@ -1422,8 +1437,14 @@ Gfx* Gfx_TwoTexScrollEnvColor(GraphicsContext* gfxCtx, s32 tile1, u32 x1, u32 y1
 
     gDPTileSync(&gfx[0]);
     gDPSetTileSize(&gfx[1], tile1, x1, y1, (x1 + ((width1 - 1) << 2)), (y1 + ((height1 - 1) << 2)));
+#if PLATFORM_PSP
+    OotTexture_RecordScroll(&gfx[1], 2048);
+#endif
     gDPTileSync(&gfx[2]);
     gDPSetTileSize(&gfx[3], tile2, x2, y2, (x2 + ((width2 - 1) << 2)), (y2 + ((height2 - 1) << 2)));
+#if PLATFORM_PSP
+    OotTexture_RecordScroll(&gfx[3], 2048);
+#endif
     gDPSetEnvColor(&gfx[4], r, g, b, a);
     gSPEndDisplayList(&gfx[5]);
 

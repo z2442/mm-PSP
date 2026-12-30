@@ -9,6 +9,7 @@
 #include "oot_psp_asset_loader.h"
 #include "oot_psp_audio_backend.h"
 #include "oot_psp_memory.h"
+#include "oot_psp_me_render.h"
 #include "padmgr.h"
 #include "PR/os_internal_flash.h"
 #include "PR/os_voice.h"
@@ -187,6 +188,10 @@ static void MmPsp_UpdateCurrentThreadStackRange(void) {
 }
 
 int OotPsp_IsRuntimeByteRangeSlow(uintptr_t start, uintptr_t end) {
+    /* The ME cannot query Allegrex thread stacks through the kernel. */
+    if (OotPspMeRender_OnMe()) {
+        return 0;
+    }
     MmPsp_UpdateCurrentThreadStackRange();
     return ((start >= sMmPspStackStart) && (end <= sMmPspStackEnd)) ||
            ((start >= sMmPspStackAltStart) && (end <= sMmPspStackAltEnd));
@@ -343,6 +348,11 @@ void* Graph_Alloc(GraphicsContext* gfxCtx, size_t size) {
 }
 
 static s32 MmPsp_DmaReadInternal(void* ram, uintptr_t vrom, size_t size, s32 audioRead) {
+    /* Large object/room transfers can reuse storage referenced by the
+     * preceding display list. Leave audio and small animation reads alone. */
+    if (!audioRead && size >= 4096) {
+        OotPspMeRender_WaitIdle();
+    }
     s32 status = audioRead ? OotPsp_AssetReadAudio(ram, vrom, size) : OotPsp_AssetRead(ram, vrom, size);
 
     if (status == OOT_PSP_ASSET_READ_OK) {

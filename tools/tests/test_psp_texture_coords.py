@@ -27,10 +27,13 @@ preamble = r'''
 #include <string.h>
 #include <math.h>
 #define TARGET_PSP 1
+#define GFX_PSP_GE 1
 #define HALF_SCREEN_WIDTH 160
 #define HALF_SCREEN_HEIGHT 120
 #define GFX_DL_HANDLER
 #define G_TX_NOMASK 0
+#define G_TX_CLAMP 2
+#define G_TEXTURE_IMAGE_FRAC 2
 #define MAX_BUFFERED 16
 struct RGBA { uint8_t r, g, b, a; };
 struct ColorCombiner { int vertex_color_source[2]; };
@@ -64,7 +67,7 @@ static TextureTileState* gfx_get_texture_tile(int slot) { return &rdp.texture_ti
 preparation = section("static inline uint32_t gfx_texture_tile_span(",
                       "static inline bool gfx_texture_axis_needs_mirror(")
 preparation += section("static inline float gfx_texture_shift_scale(",
-                      "#if defined(TARGET_PSP)\nstatic void gfx_prepare_flame_atlas_coord_state(")
+                      "#if GFX_PSP_GE\nstatic void gfx_prepare_flame_atlas_coord_state(")
 # Include the former fitting helper when checking this test against old code.
 helper = ""
 if "static GFX_DL_HANDLER void gfx_apply_unmasked_texture_axis(" in source:
@@ -91,6 +94,11 @@ static void close_to(float actual, float expected) {
     assert(fabsf(actual - expected) < 0.00001f);
 }
 int main(void) {
+    // Owl torso: a 16x16 image repeats across a 640x192 tile.
+    assert(gfx_tile_sampler_mode(G_TX_CLAMP, 4, 0, 0x9fc) == 0);
+    assert(gfx_tile_sampler_mode(G_TX_CLAMP, 4, 0, 0x2fc) == 0);
+    assert(gfx_tile_sampler_mode(G_TX_CLAMP, 4, 0, 0x3c) == G_TX_CLAMP);
+    assert(gfx_tile_sampler_mode(G_TX_CLAMP, 0, 0, 0x9fc) == G_TX_CLAMP);
     struct ShaderProgram shader = {0};
     struct ColorCombiner comb={0};
     rendering_state.tri_pipeline.comb=&comb;

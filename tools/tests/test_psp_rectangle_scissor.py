@@ -207,9 +207,9 @@ with tempfile.TemporaryDirectory(prefix="oot-rectangle-scissor-") as directory:
     path = Path(directory)
     (path / "test.c").write_text(
         preamble
-        + section(interpreter, "static void gfx_dp_set_scissor(", "static void gfx_dp_set_texture_image(")
+        + section(interpreter, "static int gfx_screen_edge_y(", "static void gfx_dp_set_texture_image(")
         + section(interpreter, "static bool gfx_rectangle_covers_width(", "static void gfx_draw_rectangle(")
-        + section(interpreter, "static void gfx_draw_rectangle(", "#if defined(TARGET_PSP)\ntypedef struct GfxRectAxisSegment")
+        + section(interpreter, "static void gfx_draw_rectangle(", "#if GFX_PSP_GE\ntypedef struct GfxRectAxisSegment")
         + section(interpreter, "static void gfx_dp_fill_rectangle(", "static void gfx_dp_set_z_image(")
         + section(backend, "static void gfx_scegu_set_viewport(", "static void gfx_scegu_set_use_alpha(")
         + native_bars

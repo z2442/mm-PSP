@@ -9,6 +9,7 @@
 #include "oot_psp_performance.h"
 #include "oot_psp_video.h"
 #include "oot_psp_frame_interpolation.h"
+#include "oot_psp_me_render.h"
 #include "oot_psp_video_thread.h"
 #include <pspgu.h>
 
@@ -30,6 +31,20 @@ extern int gfx_scegu_restore_suspend_context(void);
 
 static bool sInitialized;
 
+extern void gfx_set_task_segments(const uintptr_t* segments);
+
+/* Every entry point below may run on a thread other than the render driver.
+ * With the Media Engine renderer a frame can still be in flight: finish it
+ * (and its presentation) before touching renderer or GU state. */
+void OotPspRenderer_WaitIdle(void) {
+    OotPspMeRender_WaitIdle();
+    OotPspVideoThread_Wait();
+}
+
+void OotPspRenderer_SetTaskSegments(const uintptr_t* segments) {
+    gfx_set_task_segments(segments);
+}
+
 static void OotPspRenderer_DrawSuspendMessage(void* arg) {
     const char* const* lines = arg;
 
@@ -39,19 +54,21 @@ static void OotPspRenderer_DrawSuspendMessage(void* arg) {
 void OotPspRenderer_RenderSuspendMessage(const char* message, const char* hint) {
     const char* lines[] = { message, hint };
 
+    OotPspRenderer_WaitIdle();
     gfx_render_callback_frame(OotPspRenderer_DrawSuspendMessage, lines);
     /* The callback arguments live on this stack. */
     OotPspVideoThread_Wait();
 }
 
 bool OotPspRenderer_PrepareSuspend(void) {
-    OotPspVideoThread_Wait();
+    OotPspRenderer_WaitIdle();
     sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
     OotPspFrameInterpolation_Reset();
     return gfx_scegu_save_suspend_context() >= 0;
 }
 
 bool OotPspRenderer_Resume(void) {
+    OotPspRenderer_WaitIdle();
     if (gfx_scegu_restore_suspend_context() < 0) {
         return false;
     }
@@ -99,6 +116,7 @@ void OotPspRenderer_Init(void) {
     }
 
     gfx_init(&gfx_psp_window_api, &gfx_scegu_api, "oot-psp-port", false);
+    OotPspMeRender_Init();
     sInitialized = true;
 }
 
@@ -144,6 +162,7 @@ void OotPspRenderer_SetJpegBackgroundResolution(bool active, uint32_t width, uin
     OotPspVideoMode mode;
 
     OotPspRenderer_Init();
+    OotPspRenderer_WaitIdle();
     OotPspVideo_GetActiveMode(&mode);
 
     if (!active || (width == 0) || (height == 0) || (width > (uint32_t)mode.viewportWidth) ||
@@ -156,18 +175,22 @@ void OotPspRenderer_SetJpegBackgroundResolution(bool active, uint32_t width, uin
 }
 
 void OotPspRenderer_RequestPauseBackground(void) {
+    OotPspRenderer_WaitIdle();
     gfx_scegu_request_pause_background();
 }
 
 void OotPspRenderer_SetPauseBackgroundActive(bool active) {
+    OotPspRenderer_WaitIdle();
     gfx_scegu_set_pause_background_active(active);
 }
 
 void OotPspRenderer_RequestHomeMenuBackground(void) {
+    OotPspRenderer_WaitIdle();
     gfx_scegu_request_home_menu_background();
 }
 
 void OotPspRenderer_SetHomeMenuBackgroundActive(bool active) {
+    OotPspRenderer_WaitIdle();
     gfx_scegu_set_home_menu_background_active(active);
 }
 
@@ -175,6 +198,7 @@ int OotPspRenderer_ApplyVideoSettings(void) {
     int result;
 
     OotPspRenderer_Init();
+    OotPspRenderer_WaitIdle();
     OotPspFrameInterpolation_Reset();
     result = gfx_scegu_apply_video_mode();
     /* The DVE transition reinitializes the GU and can invalidate texture data
@@ -191,6 +215,7 @@ void OotPspRenderer_RenderHomeMenu(int selectedIndex, int screen, int submenuSel
     OotPspHomeMenuRenderArgs args;
 
     OotPspRenderer_Init();
+    OotPspRenderer_WaitIdle();
     OotPspFrameInterpolation_Reset();
     args.selectedIndex = selectedIndex;
     args.screen = screen;
@@ -208,6 +233,7 @@ void OotPspRenderer_RenderFirstBootProgress(uint32_t progressPermille, const cha
     OotPspFirstBootProgressRenderArgs args;
 
     OotPspRenderer_Init();
+    OotPspRenderer_WaitIdle();
     args.progressPermille = progressPermille;
     args.statusMessage = statusMessage;
     args.error = error;

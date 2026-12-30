@@ -236,6 +236,12 @@ void func_809C4BC4(EnBomBowlMan* this, PlayState* play) {
         if (code == 1) {
             Math_Vec3f_Copy(&this->actor.world.pos, &D_809C61A0[i]);
             this->unk_2DC[code - 1] = this;
+#if PLATFORM_PSP
+            // Jim can occupy the center position without spawning a child.
+            if (i == 2) {
+                this->unk_2D8 = this;
+            }
+#endif
         } else {
             Math_Vec3f_Copy(&sp7C, &D_809C61A0[i]);
             bomBowlMan = (EnBomBowlMan*)Actor_SpawnAsChild(&play->actorCtx, &this->actor, play, ACTOR_EN_BOM_BOWL_MAN,

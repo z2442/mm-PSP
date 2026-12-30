@@ -1,5 +1,6 @@
 #if PLATFORM_PSP
 #include "oot_psp_frame_interpolation.h"
+#include "oot_texture_animation.h"
 #endif
 /*
  * File: z_actor.c
@@ -2831,7 +2832,13 @@ void Actor_Draw(PlayState* play, Actor* actor) {
         }
     }
 
+#if PLATFORM_PSP
+    Gfx* xluStart = POLY_XLU_DISP;
+#endif
     actor->draw(actor, play);
+#if PLATFORM_PSP
+    OotTexture_RecordEffectColors(xluStart, POLY_XLU_DISP);
+#endif
 
     if (actor->colorFilterTimer != 0) {
         if (actor->colorFilterParams & COLORFILTER_BUFFLAG_XLU) {

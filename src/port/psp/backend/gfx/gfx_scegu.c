@@ -37,12 +37,14 @@
 #include "psp_texture_manager.h"
 #include "gfx_fast3d.h"
 #include "gfx_psp_submit.h"
+#include "oot_psp_zone_profile.h"
 
 /* Limit batching to this backend, including its shadow pass. SDK/intraFont
  * entry points retain their normal behavior; all arena uploads are already
  * coherent if one of those calls publishes our pending draws early. */
 #define sceGuDrawArray gfx_psp_submit_draw_array
 #define sceGuGetMemory gfx_psp_submit_get_memory
+#define sceGuFinish gfx_psp_submit_finish
 #include "oot_psp_controls.h"
 #include "oot_psp_dve.h"
 #include "oot_psp_memory.h"
@@ -51,6 +53,7 @@
 #include "oot_psp_shadow.h"
 
 #include "oot_port_macros.h"
+#include "oot_psp_me_render_tu.h"
 
 #define LCD_BUFFER_WIDTH 512
 #define LCD_SCREEN_WIDTH 480
@@ -149,11 +152,13 @@ unsigned int __attribute__((aligned(64))) list[GFX_PSP_COMMAND_LIST_BYTES / size
 
 static void gfx_scegu_start_list(void);
 
-/* 3D/fog uploads live in the cached arena. UI and shadow sprites still use
+/* 3D, fog and RDP sprites use the cached arena. Home menu and shadow sprites use
  * inline uncached allocations. Reserve room for subsequent draw/state commands
  * and fence both kinds of storage before reusing a full list or vertex arena.
  * GE state and the frame/depth buffers persist across direct lists. */
 #define GU_LIST_COMMAND_RESERVE 4096
+
+void gfx_scegu_sync_texture_cache(void);
 
 static void gfx_scegu_reserve_list_memory(size_t dataSize) {
     const size_t allocationSize = (dataSize + 3) & ~(size_t)3;
@@ -163,17 +168,28 @@ static void gfx_scegu_reserve_list_memory(size_t dataSize) {
         return;
     }
 
-    sceGuFinish();
-    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
-    gfx_scegu_start_list();
+    gfx_scegu_sync_texture_cache();
+}
+
+static void gfx_scegu_sync_texture_cache_service(void* unused) {
+    (void)unused;
+    gfx_scegu_sync_texture_cache();
 }
 
 void gfx_scegu_sync_texture_cache(void) {
+    if (OotPspMeRender_OnMe()) {
+        /* GE list finish/sync/start need the kernel. */
+        OotPspMeRender_CallMain(gfx_scegu_sync_texture_cache_service, NULL, 0);
+        return;
+    }
     /* Texture-cache eviction reuses the same VRAM addresses immediately. Make
      * sure every draw that references the old contents has completed before
      * the allocator overwrites them, then continue the frame in a fresh list. */
     sceGuFinish();
-    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    {
+        OOT_PSP_ZONE(OOT_PSP_ZONE_WAIT);
+        sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    }
     gfx_scegu_start_list();
 }
 
@@ -290,9 +306,11 @@ typedef char FogColorVertex_size_check[(sizeof(FogColorVertex) == 16) ? 1 : -1];
 
 typedef struct VertexColor {
     unsigned short a, b;
-    unsigned long color;
+    uint32_t color;
     unsigned short x, y, z;
 } VertexColor;
+
+_Static_assert(sizeof(VertexColor) == 16 && offsetof(VertexColor, x) == 8, "GU sprite vertex layout");
 
 /* Color combiners retain ShaderProgram pointers, so cache entries must never
  * move or be evicted. Open addressing keeps those pointers stable while
@@ -386,13 +404,19 @@ static void* gfx_scegu_upload_vertices(const void* source, size_t bytes) {
         /* Current batches are bounded by MAX_BUFFERED and fit the arena. */
         abort();
     }
+    /* Written back in bulk before the GE stall address next advances. */
     OotPsp_MemcpyVfpu(vertices, source, bytes);
-    gfx_psp_submit_writeback_vertices(vertices, bytes);
     return vertices;
 }
 
+static uintptr_t sGeEdramCpuBase;
+
 static void *gfx_scegu_vram_cpu_addr(const void *vramBuffer) {
-    return (void *)(((uintptr_t)sceGeEdramGetAddr() | 0x40000000U) + ((uintptr_t)vramBuffer & 0x00FFFFFFU));
+    if (sGeEdramCpuBase == 0) {
+        /* First use is Allegrex initialization; the address never changes. */
+        sGeEdramCpuBase = (uintptr_t)sceGeEdramGetAddr() | 0x40000000U;
+    }
+    return (void *)(sGeEdramCpuBase + ((uintptr_t)vramBuffer & 0x00FFFFFFU));
 }
 
 static bool gfx_scegu_read_depth(int32_t x, int32_t y, uint16_t *depth) {
@@ -408,7 +432,11 @@ static bool gfx_scegu_read_depth(int32_t x, int32_t y, uint16_t *depth) {
 
     /* Logic may already be building the next tick while GE writes this depth
      * buffer. Only consumers of that result need to join the video worker. */
-    OotPspVideoThread_Wait();
+    if (!OotPspMeRender_IsActive()) {
+        OotPspVideoThread_Wait();
+    }
+    /* With the Media Engine renderer the render driver owns the video worker;
+     * read the latest depth as N64 code reads the Z-buffer, without a fence. */
     depthBuffer = (const volatile uint16_t *)gfx_scegu_vram_cpu_addr(sDepthBuffer);
     *depth = depthBuffer[(screenY * BUF_WIDTH) + screenX];
     return true;
@@ -466,10 +494,30 @@ static uint16_t gfx_scegu_make_rgb565(unsigned int r, unsigned int g, unsigned i
 }
 
 void gfx_scegu_apply_vismono(uint8_t primR, uint8_t primG, uint8_t primB, uint8_t alpha,
+                             uint8_t envR, uint8_t envG, uint8_t envB);
+
+typedef struct GfxSceguVisMonoArgs {
+    uint8_t primR, primG, primB, alpha, envR, envG, envB;
+} GfxSceguVisMonoArgs;
+
+static void gfx_scegu_apply_vismono_service(void* data) {
+    const GfxSceguVisMonoArgs* args = data;
+
+    gfx_scegu_apply_vismono(args->primR, args->primG, args->primB, args->alpha, args->envR, args->envG,
+                            args->envB);
+}
+
+void gfx_scegu_apply_vismono(uint8_t primR, uint8_t primG, uint8_t primB, uint8_t alpha,
                              uint8_t envR, uint8_t envG, uint8_t envB) {
     void *framebuffer;
 
     if (alpha == 0) {
+        return;
+    }
+    if (OotPspMeRender_OnMe()) {
+        GfxSceguVisMonoArgs args = { primR, primG, primB, alpha, envR, envG, envB };
+
+        OotPspMeRender_CallMain(gfx_scegu_apply_vismono_service, &args, sizeof(args));
         return;
     }
 
@@ -477,7 +525,10 @@ void gfx_scegu_apply_vismono(uint8_t primR, uint8_t primG, uint8_t primB, uint8_
      * filters the active GU buffer. A new direct list preserves the GE state
      * and lets later overlay commands continue in their original order. */
     sceGuFinish();
-    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    {
+        OOT_PSP_ZONE(OOT_PSP_ZONE_WAIT);
+        sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    }
 
     framebuffer = gfx_scegu_vram_cpu_addr(sDrawBuffer);
 
@@ -830,6 +881,9 @@ static void gfx_scegu_draw_home_menu_text(int x, int y, const char *text, float 
         float scale = gfx_scegu_home_menu_scale();
 
         gfx_scegu_apply_home_menu_2d_view();
+        /* intraFont uses the SDK's sceGuGetMemory/sceGuDrawArray, which
+         * advance the stall address themselves. */
+        gfx_psp_submit_publish_vertices();
         intraFontActivate(sHomeMenuFont);
         intraFontSetStyle(sHomeMenuFont, size * scale, color, shadowColor, 0.0f,
                           options | INTRAFONT_STRING_ASCII);
@@ -1143,6 +1197,7 @@ static void gfx_scegu_render_controller_mapping(int selectedIndex, const char* s
 
 #if OOT_PSP_USE_INTRAFONT
     if (gfx_scegu_ensure_home_menu_font()) {
+        gfx_psp_submit_publish_vertices();
         intraFontActivate(sHomeMenuFont);
 
         for (row = firstRow; row < firstRow + visibleRows; row++) {
@@ -1323,8 +1378,6 @@ static inline int texenv_set_texture(UNUSED struct ShaderProgram *prg) {
 }
 
 static inline int texenv_set_texture_color(struct ShaderProgram *prg) {
-    int mode;
-
     if (prg->cc.opt_texture_add) {
         return GU_TFX_ADD;
     }
@@ -1333,26 +1386,10 @@ static inline int texenv_set_texture_color(struct ShaderProgram *prg) {
         return GU_TFX_BLEND;
     }
 
-    /*@Hack: lord forgive me for this, but this is easier */
-    switch (prg->shader_id) {
-        case 0x0000038D: // mario's eyes
-        case 0x01045A00: // peach letter
-        case 0x01200A00: // intro copyright fade in
-            mode = GU_TFX_DECAL;
-            break;
-        case 0x00000551: // goddard
-            mode = GU_TFX_BLEND;
-            break;
-        default:
-            mode = GU_TFX_MODULATE;
-            break;
-    }
-
-    return mode;
+    return GU_TFX_MODULATE;
 }
 
 static inline int texenv_set_texture_texture(UNUSED struct ShaderProgram *prg) {
-    /*@Note: hack shader 0x1A00A6F for Bowser/Peach Paintings (still broken, but just fixed on peach)*/
     return GU_TFX_DECAL;
 }
 
@@ -1407,17 +1444,8 @@ static void gfx_scegu_apply_shader(struct ShaderProgram *prg) {
 #endif
 
     if (prg->num_inputs) {
-        // have colors
-        // TODO: more than one color (maybe glSecondaryColorPointer?)
-        // HACK: if there's a texture and two colors, one of them is likely for speculars or some shit
-        // (see mario head)
-        //       if there's two colors but no texture, the real color is likely the second one
-        /*
-        const int hack = (prg->num_inputs > 1) * (4 - (int)prg->texture_used[0]);
-        glEnableClientState(GL_COLOR_ARRAY);
-        glColorPointer(4, GL_FLOAT, cur_buf_stride, ofs + hack);
-        ofs += 4 * prg->num_inputs;
-        */
+        // Multiple vertex colors are currently handled through the combined
+        // vertex layout in gfx_fast3d.c.
     }
 
     if (prg->shader_id & SHADER_OPT_TEXTURE_EDGE) {
@@ -1485,7 +1513,9 @@ static struct ShaderProgram *gfx_scegu_create_shader(uint32_t shader_id) {
     if ((prg == NULL) || (shader_program_cache_count >= SHADER_PROGRAM_CACHE_CAPACITY)) {
         static const char message[] = "Shader program cache exhausted!\n";
 
-        sceIoWrite(1, message, sizeof(message) - 1);
+        if (!OotPspMeRender_OnMe()) {
+            sceIoWrite(1, message, sizeof(message) - 1);
+        }
         abort();
     }
 
@@ -1700,10 +1730,16 @@ static void gfx_scegu_set_depth_mask(bool z_upd) {
 
 static void gfx_scegu_set_depth_bias(unsigned int bias) {
     if (sAppliedDepthBias != bias) {
-        /* GE uses reversed depth: positive offsets pull decals forward. */
-        sceGuDepthOffset(bias);
+        /* Projection produces reversed 0..W depth directly. Keep the offset
+         * on that zero-centered viewport instead of restoring SDK -W..W. */
+        sceGuSendCommandf(0x47 /* VIEWPORTZCENTER */, (float)bias);
         sAppliedDepthBias = bias;
     }
+}
+
+bool gfx_scegu_uses_full_display(void) {
+    return gfx_current_dimensions.width == (uint32_t)SCR_WIDTH &&
+           gfx_current_dimensions.height == (uint32_t)SCR_HEIGHT;
 }
 
 static void gfx_scegu_set_viewport(int x, int y, int width, int height) {
@@ -1763,6 +1799,14 @@ void gfx_scegu_set_lighting(const struct GfxPspLighting* lighting) {
         sceGuEnable(GU_LIGHTING);
         sAppliedLightingEnabled = 1;
     }
+    /* Consecutive materials usually share all lights. Only active slots
+     * contribute to the hardware state. Re-enabling above still matters
+     * after a fog overlay. */
+    if (sAppliedLightingValid && sAppliedLighting.count == lighting->count &&
+        sAppliedLighting.ambient == lighting->ambient &&
+        !memcmp(sAppliedLighting.lights, lighting->lights, lighting->count * sizeof(lighting->lights[0]))) {
+        return;
+    }
     if (!sAppliedLightingValid) {
         sceGuLightMode(GU_SINGLE_COLOR);
         /* Ambient material alpha tracks the per-vertex surface/pass alpha.
@@ -1808,6 +1852,70 @@ static void gfx_scegu_draw_triangles(float buf_vbo[], UNUSED size_t buf_vbo_len,
                    GU_VERTEX_32BITF | GU_TRANSFORM_3D, 3 * buf_vbo_num_tris, 0, buf);
 }
 
+/* 3D batches are emitted straight into the cached vertex arena instead of a
+ * static staging buffer that was then copied (~280 KB per frame in a busy
+ * scene). The renderer reserves a maximum-size batch, writes vertices in
+ * place, and commits the used size when the batch is drawn. */
+void *gfx_scegu_reserve_batch_vertices(size_t maxBytes) {
+    void *vertices = gfx_psp_submit_reserve_vertices(maxBytes);
+
+    if (vertices == NULL) {
+        /* No allocation can be recycled while an older PRIM still reads it. */
+        gfx_scegu_sync_texture_cache();
+        vertices = gfx_psp_submit_reserve_vertices(maxBytes);
+    }
+    if (vertices == NULL) {
+        abort();
+    }
+    return vertices;
+}
+
+static void gfx_scegu_draw_arena_triangles(const void *vertices, size_t numTris) {
+    if (!is_shader_enabled(cur_shader->shader_id)) {
+        gfx_scegu_apply_shader(get_shader_from_id(get_shader_remap(cur_shader->shader_id)));
+    }
+    sceGuDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_NORMAL_32BITF |
+                   GU_VERTEX_32BITF | GU_TRANSFORM_3D, 3 * numTris, 0, vertices);
+}
+
+/* Draw the open reservation. Command-list space is secured first: a list
+ * rollover resets the arena, which keeps an open reservation but would
+ * reclaim a committed one before its draw is queued. */
+void gfx_scegu_draw_batch_triangles(const void *vertices, size_t bytes, size_t numTris) {
+    gfx_scegu_reserve_list_memory(0);
+    gfx_psp_submit_commit_vertices(bytes);
+    gfx_scegu_draw_arena_triangles(vertices, numTris);
+}
+
+/* A separate arena copy of a queued batch, for passes that change UVs or
+ * alpha. The caller edits the copy, then draws it with the function below. */
+void *gfx_scegu_copy_batch_vertices(const void *vertices, size_t bytes) {
+    void *copy;
+
+    gfx_scegu_reserve_list_memory(0);
+    copy = gfx_psp_submit_alloc_vertices(bytes);
+    if (copy == NULL) {
+        gfx_scegu_sync_texture_cache();
+        copy = gfx_psp_submit_alloc_vertices(bytes);
+    }
+    if (copy == NULL) {
+        abort();
+    }
+    /* A rollover above resets the arena while the source batch is still
+     * being read, so the copy may now start inside it. */
+    if (((const char *)copy < (const char *)vertices + bytes) &&
+        ((const char *)vertices < (const char *)copy + bytes)) {
+        memmove(copy, vertices, bytes);
+    } else {
+        OotPsp_MemcpyVfpu(copy, vertices, bytes);
+    }
+    return copy;
+}
+
+void gfx_scegu_draw_copied_triangles(const void *vertices, size_t numTris) {
+    gfx_scegu_draw_arena_triangles(vertices, numTris);
+}
+
 /* Retained buffers stay pinned until the next frame joins the video worker. */
 void gfx_scegu_draw_native_mesh(const void* vertices, const uint16_t* indices,
                                unsigned int count, const float model[4][4], uint32_t cull) {
@@ -1836,7 +1944,9 @@ static void gfx_scegu_draw_texture_multiply_triangles(float buf_vbo[], size_t bu
                                                        size_t buf_vbo_num_tris) {
     struct ShaderProgram *restoreShader = sAppliedShader;
     const size_t vertexCount = 3 * buf_vbo_num_tris;
-    void *buf = gfx_scegu_upload_vertices(buf_vbo, buf_vbo_len);
+    /* gfx_flush already allocated the immutable overlay in the GE arena. */
+    const void* buf = buf_vbo;
+    (void)buf_vbo_len;
     gfx_scegu_set_lighting(NULL);
 
     /* TEXEL1 * TEXEL0 cannot be expressed by the GU's single texture unit.
@@ -1878,7 +1988,6 @@ static void gfx_scegu_draw_color_add_triangles(float buf_vbo[], size_t buf_vbo_l
     for (size_t i = 0; i < vertexCount; i++) {
         vertices[i].color = rgb | (useTextureAlpha ? (vertices[i].color & 0xFF000000U) : 0xFF000000U);
     }
-    gfx_psp_submit_writeback_vertices(vertices, buf_vbo_len);
     /* Both blend endpoints are PRIMITIVE RGB, so texture RGB cancels.
      * Texture alpha still masks the additive term of transparent materials. */
     sceGuEnable(GU_TEXTURE_2D);
@@ -1963,7 +2072,7 @@ static void gfx_scegu_draw_fog_triangles(float buf_vbo[], size_t buf_vbo_len,
 }
 
 void gfx_scegu_draw_triangles_2d(float buf_vbo[], UNUSED size_t buf_vbo_len, UNUSED size_t buf_vbo_num_tris) {
-    VertexColor *quad;
+    VertexColor quad[2] __attribute__((aligned(16)));
     int originX;
     int originY;
 
@@ -1973,9 +2082,9 @@ void gfx_scegu_draw_triangles_2d(float buf_vbo[], UNUSED size_t buf_vbo_len, UNU
         gfx_scegu_apply_shader(get_shader_from_id(get_shader_remap(cur_shader->shader_id)));
     }
 
-    gfx_scegu_reserve_list_memory(sizeof(VertexColor) * 2);
-    quad = sceGuGetMemory(sizeof(VertexColor) * 2);
-    OotPsp_MemcpyVfpu(quad, buf_vbo, sizeof(VertexColor) * 2);
+    /* Finish both corners before uploading. The caller reuses its vertices
+     * for a second texture pass, so keep its coordinates viewport-relative. */
+    memcpy(quad, buf_vbo, sizeof(quad));
 
     /* GU_TRANSFORM_2D bypasses the centered 3D viewport, so apply its origin to screen-space rectangles explicitly. */
     originX = (SCR_WIDTH - (int)gfx_current_dimensions.width) / 2;
@@ -1985,7 +2094,8 @@ void gfx_scegu_draw_triangles_2d(float buf_vbo[], UNUSED size_t buf_vbo_len, UNU
     quad[1].x += originX;
     quad[1].y += originY;
 
-    sceGuDrawArray(GU_SPRITES, GU_TEXTURE_16BIT | GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D, 2, 0, quad);
+    const void* vertices = gfx_scegu_upload_vertices(quad, sizeof(quad));
+    sceGuDrawArray(GU_SPRITES, GU_TEXTURE_16BIT | GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D, 2, 0, vertices);
 }
 
 void gfx_scegu_draw_texture_multiply_triangles_2d(float buf_vbo[], UNUSED size_t buf_vbo_len,
@@ -2099,7 +2209,11 @@ static void gfx_scegu_configure_gu_buffers(void) {
     sceGuDepthBuffer(sDepthBuffer, BUF_WIDTH);
     sceGuOffset(2048 - (SCR_WIDTH / 2), 2048 - (SCR_HEIGHT / 2));
     sceGuViewport(2048, 2048, SCR_WIDTH, SCR_HEIGHT);
-    sceGuDepthRange(0xffff, 0);
+    sceGuDepthRange(0xffff, 0); /* Retain the full fragment MinZ/MaxZ range. */
+    /* gfx_upload_projection_matrix produces reversed 0..W clip depth. Avoid
+     * subtracting nearly equal float24 values in the GE viewport transform. */
+    sceGuSendCommandf(0x44 /* VIEWPORTZSCALE */, 65535.0f);
+    sceGuSendCommandf(0x47 /* VIEWPORTZCENTER */, 0.0f);
     sceGuScissor(0, 0, SCR_WIDTH, SCR_HEIGHT);
     sScissorBounds[0] = sScissorBounds[1] = 0;
     sScissorBounds[2] = SCR_WIDTH;
@@ -2121,7 +2235,10 @@ static void gfx_scegu_configure_gu_buffers(void) {
     sceGuTexOffset(0.0f, 0.0f);
     sceGuTexWrap(GU_REPEAT, GU_REPEAT);
     sceGuFinish();
-    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    {
+        OOT_PSP_ZONE(OOT_PSP_ZONE_WAIT);
+        sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    }
     sceDisplayWaitVblankStart();
     sceGuDisplay(GU_TRUE);
 }
@@ -2190,7 +2307,10 @@ int gfx_scegu_apply_video_mode(void) {
         return -1000;
     }
 
-    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    {
+        OOT_PSP_ZONE(OOT_PSP_ZONE_WAIT);
+        sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    }
     if (sPendingBuffer != NULL) {
         sceDisplayWaitVblankStart();
         sPendingBuffer = NULL;
@@ -2246,6 +2366,9 @@ static void gfx_scegu_init(void) {
     OotPspVideoMode initialMode;
     void *backgroundStorage;
     size_t texmanSize;
+
+    /* Resolve the constant VRAM CPU base on Allegrex before any ME frame. */
+    (void)gfx_scegu_vram_cpu_addr(NULL);
 
     sVramSize = OotPspDve_GetEdramSize();
     if (sVramSize < sceGeEdramGetSize()) {
@@ -2466,15 +2589,19 @@ static void gfx_scegu_present_interlaced(void) {
                    (void *)(dst + ((uintptr_t)BUF_WIDTH * TV_INTERLACED_FIELD_OFFSET * sColorPixelSize)));
     sceGuTexSync();
     sceGuFinish();
-    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    {
+        OOT_PSP_ZONE(OOT_PSP_ZONE_WAIT);
+        sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    }
 
     sDrawBuffer = sPrimaryBuffer;
     sDisplayBuffer = sSecondaryBuffer;
 }
 
+
 static void gfx_scegu_present_triple(int vsync) {
     void *front = NULL;
-    int width, format, i;
+    int width = 0, format = 0, i;
 
     /* Never overwrite a queued scanout target. With three buffers the CPU/GE
      * can render the next frame while this one waits for the next vblank. */
@@ -2487,8 +2614,9 @@ static void gfx_scegu_present_triple(int vsync) {
         sPendingBuffer = NULL;
     }
     sceDisplayGetFrameBuf(&front, &width, &format, PSP_DISPLAY_SETBUF_IMMEDIATE);
-    sceDisplaySetFrameBuf(gfx_scegu_vram_cpu_addr(sDrawBuffer), BUF_WIDTH, sColorPixelFormat,
-                          vsync ? PSP_DISPLAY_SETBUF_NEXTFRAME : PSP_DISPLAY_SETBUF_IMMEDIATE);
+    int result = sceDisplaySetFrameBuf(gfx_scegu_vram_cpu_addr(sDrawBuffer), BUF_WIDTH, sColorPixelFormat,
+                                       vsync ? PSP_DISPLAY_SETBUF_NEXTFRAME : PSP_DISPLAY_SETBUF_IMMEDIATE);
+    (void)result;
     sDisplayBuffer = sDrawBuffer;
     sPendingBuffer = vsync ? sDrawBuffer : NULL;
     for (i = 0; i < sColorBufferCount; i++) {
@@ -2505,7 +2633,10 @@ static int sFrameVSync;
 static void gfx_scegu_complete_frame(void) {
     void *previousDrawBuffer = sDrawBuffer;
 
-    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    {
+        OOT_PSP_ZONE(OOT_PSP_ZONE_WAIT);
+        sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    }
     if (sColorBufferCount == 3) {
         gfx_scegu_present_triple(sFrameVSync);
         return;

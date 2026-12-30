@@ -132,20 +132,30 @@ static OotPspPackedAssetCacheBlock sOotPspPackedCacheBlocks[OOT_PSP_PACKED_CACHE
 static OotPspPackedAssetCacheBlock* sOotPspPackedCacheLookup[OOT_PSP_PACKED_CACHE_LOOKUP_COUNT];
 static OotPspLoadedAssetRange sOotPspLoadedAssetRanges[OOT_PSP_LOADED_ASSET_RANGE_COUNT];
 static OotPspLoadedAssetSerialRange sOotPspLoadedAssetSerialRanges[OOT_PSP_LOADED_ASSET_RANGE_COUNT];
-static const OotPspLoadedAssetRange* sOotPspNativeTextureRangeCache[OOT_PSP_NATIVE_TEXTURE_RANGE_CACHE_COUNT];
-static const OotPspLoadedAssetRange* sOotPspLastNativeTextureRange;
-static const OotPspLoadedAssetRange* sOotPspNativeAssetRangeCache[OOT_PSP_NATIVE_ASSET_RANGE_CACHE_COUNT];
-static const OotPspLoadedAssetRange* sOotPspLastNativeAssetRange;
-static OotPspNativeByteRangeCacheEntry sOotPspNativeByteRangeCache[OOT_PSP_NATIVE_BYTE_RANGE_CACHE_COUNT];
+/* MM keeps native byte mappings for assets with mixed byte order. Keep
+ * renderer-written lookup hints on separate cache lines from loader state. */
+static struct __attribute__((aligned(64))) {
+    const OotPspLoadedAssetRange* NativeTextureRangeCache[OOT_PSP_NATIVE_TEXTURE_RANGE_CACHE_COUNT];
+    const OotPspLoadedAssetRange* LastNativeTextureRange;
+    const OotPspLoadedAssetRange* NativeAssetRangeCache[OOT_PSP_NATIVE_ASSET_RANGE_CACHE_COUNT];
+    const OotPspLoadedAssetRange* LastNativeAssetRange;
+    OotPspNativeByteRangeCacheEntry NativeByteRangeCache[OOT_PSP_NATIVE_BYTE_RANGE_CACHE_COUNT];
+    size_t NativeTextureRangeCacheNext;
+    size_t NativeAssetRangeCacheNext;
+} sNativeRangeHints;
 static u32 sOotPspNativeByteRangeCacheGeneration = 1;
+/* Only the renderer queries (and so writes) this cache, possibly on the Media
+ * Engine. Both arrays fill whole cache lines so neither processor's write-back
+ * can carry stale bytes of neighboring loader state (test_psp_me_cache_layout). */
 static OotPspAssetRangeSerialCacheEntry sOotPspAssetRangeSerialCache[OOT_PSP_ASSET_RANGE_SERIAL_CACHE_SET_COUNT]
-                                                                [OOT_PSP_ASSET_RANGE_SERIAL_CACHE_WAYS];
-static u8 sOotPspAssetRangeSerialCacheNext[OOT_PSP_ASSET_RANGE_SERIAL_CACHE_SET_COUNT];
+                                                                [OOT_PSP_ASSET_RANGE_SERIAL_CACHE_WAYS]
+    __attribute__((aligned(64)));
+static u8 sOotPspAssetRangeSerialCacheNext[OOT_PSP_ASSET_RANGE_SERIAL_CACHE_SET_COUNT] __attribute__((aligned(64)));
+_Static_assert((sizeof(sOotPspAssetRangeSerialCache) & 63) == 0 && (sizeof(sOotPspAssetRangeSerialCacheNext) & 63) == 0,
+               "renderer-written asset caches must fill whole cache lines");
 static u32 sOotPspAssetRangeSerialCacheGeneration = 1;
 static size_t sOotPspLoadedAssetSerialRangeCount;
 static s32 sOotPspLoadedAssetSerialRangeIndexComplete = true;
-static size_t sOotPspNativeTextureRangeCacheNext;
-static size_t sOotPspNativeAssetRangeCacheNext;
 static size_t sOotPspLoadedAssetRangeNext;
 static size_t sOotPspLoadedAssetRangeHighWater;
 static u16 sOotPspLoadedAssetRangeFreeSlots[OOT_PSP_LOADED_ASSET_RANGE_COUNT];
@@ -1697,22 +1707,22 @@ static void OotPsp_StoreLoadedAssetRange(void* ram, size_t size, uintptr_t asset
 static void OotPsp_ForgetNativeTextureRangeCache(const OotPspLoadedAssetRange* range) {
     size_t i;
 
-    if (sOotPspLastNativeTextureRange == range) {
-        sOotPspLastNativeTextureRange = NULL;
+    if (sNativeRangeHints.LastNativeTextureRange == range) {
+        sNativeRangeHints.LastNativeTextureRange = NULL;
     }
-    if (sOotPspLastNativeAssetRange == range) {
-        sOotPspLastNativeAssetRange = NULL;
+    if (sNativeRangeHints.LastNativeAssetRange == range) {
+        sNativeRangeHints.LastNativeAssetRange = NULL;
     }
 
     for (i = 0; i < OOT_PSP_NATIVE_TEXTURE_RANGE_CACHE_COUNT; i++) {
-        if (sOotPspNativeTextureRangeCache[i] == range) {
-            sOotPspNativeTextureRangeCache[i] = NULL;
+        if (sNativeRangeHints.NativeTextureRangeCache[i] == range) {
+            sNativeRangeHints.NativeTextureRangeCache[i] = NULL;
         }
     }
 
     for (i = 0; i < OOT_PSP_NATIVE_ASSET_RANGE_CACHE_COUNT; i++) {
-        if (sOotPspNativeAssetRangeCache[i] == range) {
-            sOotPspNativeAssetRangeCache[i] = NULL;
+        if (sNativeRangeHints.NativeAssetRangeCache[i] == range) {
+            sNativeRangeHints.NativeAssetRangeCache[i] = NULL;
         }
     }
 }
@@ -1737,29 +1747,29 @@ static void OotPsp_RememberNativeTextureRange(const OotPspLoadedAssetRange* rang
     }
 
     for (i = 0; i < OOT_PSP_NATIVE_TEXTURE_RANGE_CACHE_COUNT; i++) {
-        if (sOotPspNativeTextureRangeCache[i] == range) {
+        if (sNativeRangeHints.NativeTextureRangeCache[i] == range) {
             return;
         }
     }
 
-    sOotPspNativeTextureRangeCache[sOotPspNativeTextureRangeCacheNext] = range;
-    sOotPspNativeTextureRangeCacheNext =
-        (sOotPspNativeTextureRangeCacheNext + 1) % OOT_PSP_NATIVE_TEXTURE_RANGE_CACHE_COUNT;
+    sNativeRangeHints.NativeTextureRangeCache[sNativeRangeHints.NativeTextureRangeCacheNext] = range;
+    sNativeRangeHints.NativeTextureRangeCacheNext =
+        (sNativeRangeHints.NativeTextureRangeCacheNext + 1) % OOT_PSP_NATIVE_TEXTURE_RANGE_CACHE_COUNT;
 }
 
 static inline __attribute__((always_inline)) const OotPspLoadedAssetRange*
 OotPsp_FindCachedNativeTextureRange(uintptr_t ram) {
     size_t i;
 
-    if (OotPsp_IsNativeLoadedTextureByteRange(sOotPspLastNativeTextureRange, ram)) {
-        return sOotPspLastNativeTextureRange;
+    if (OotPsp_IsNativeLoadedTextureByteRange(sNativeRangeHints.LastNativeTextureRange, ram)) {
+        return sNativeRangeHints.LastNativeTextureRange;
     }
 
     for (i = 0; i < OOT_PSP_NATIVE_TEXTURE_RANGE_CACHE_COUNT; i++) {
-        const OotPspLoadedAssetRange* range = sOotPspNativeTextureRangeCache[i];
+        const OotPspLoadedAssetRange* range = sNativeRangeHints.NativeTextureRangeCache[i];
 
         if (OotPsp_IsNativeLoadedTextureByteRange(range, ram)) {
-            sOotPspLastNativeTextureRange = range;
+            sNativeRangeHints.LastNativeTextureRange = range;
             return range;
         }
     }
@@ -1770,7 +1780,7 @@ OotPsp_FindCachedNativeTextureRange(uintptr_t ram) {
 static void OotPsp_ClearNativeByteRangeCache(void) {
     sOotPspNativeByteRangeCacheGeneration++;
     if (sOotPspNativeByteRangeCacheGeneration == 0) {
-        memset(sOotPspNativeByteRangeCache, 0, sizeof(sOotPspNativeByteRangeCache));
+        memset(sNativeRangeHints.NativeByteRangeCache, 0, sizeof(sNativeRangeHints.NativeByteRangeCache));
         sOotPspNativeByteRangeCacheGeneration = 1;
     }
 }
@@ -1784,7 +1794,7 @@ static inline __attribute__((always_inline)) const OotPspLoadedAssetRange*
 OotPsp_FindCachedNativeByteRange(uintptr_t ram) {
     uintptr_t page = ram >> OOT_PSP_NATIVE_BYTE_RANGE_PAGE_SHIFT;
     const OotPspNativeByteRangeCacheEntry* entry =
-        &sOotPspNativeByteRangeCache[OotPsp_NativeByteRangeCacheIndex(ram)];
+        &sNativeRangeHints.NativeByteRangeCache[OotPsp_NativeByteRangeCacheIndex(ram)];
     const OotPspLoadedAssetRange* range = entry->range;
 
     if ((entry->generation == sOotPspNativeByteRangeCacheGeneration) && (entry->page == page) &&
@@ -1803,7 +1813,7 @@ OotPsp_RememberNativeByteRange(const OotPspLoadedAssetRange* range, uintptr_t ra
         return;
     }
 
-    entry = &sOotPspNativeByteRangeCache[OotPsp_NativeByteRangeCacheIndex(ram)];
+    entry = &sNativeRangeHints.NativeByteRangeCache[OotPsp_NativeByteRangeCacheIndex(ram)];
     entry->page = ram >> OOT_PSP_NATIVE_BYTE_RANGE_PAGE_SHIFT;
     entry->range = range;
     entry->generation = sOotPspNativeByteRangeCacheGeneration;
@@ -1817,31 +1827,31 @@ static void OotPsp_RememberNativeAssetRange(const OotPspLoadedAssetRange* range)
     }
 
     for (i = 0; i < OOT_PSP_NATIVE_ASSET_RANGE_CACHE_COUNT; i++) {
-        if (sOotPspNativeAssetRangeCache[i] == range) {
+        if (sNativeRangeHints.NativeAssetRangeCache[i] == range) {
             return;
         }
     }
 
-    sOotPspNativeAssetRangeCache[sOotPspNativeAssetRangeCacheNext] = range;
-    sOotPspNativeAssetRangeCacheNext =
-        (sOotPspNativeAssetRangeCacheNext + 1) % OOT_PSP_NATIVE_ASSET_RANGE_CACHE_COUNT;
+    sNativeRangeHints.NativeAssetRangeCache[sNativeRangeHints.NativeAssetRangeCacheNext] = range;
+    sNativeRangeHints.NativeAssetRangeCacheNext =
+        (sNativeRangeHints.NativeAssetRangeCacheNext + 1) % OOT_PSP_NATIVE_ASSET_RANGE_CACHE_COUNT;
 }
 
 static inline __attribute__((always_inline)) const OotPspLoadedAssetRange*
 OotPsp_FindCachedNativeAssetRange(uintptr_t ramStart, uintptr_t ramEnd) {
     size_t i;
 
-    if (OotPsp_IsNativeLoadedAssetByteRange(sOotPspLastNativeAssetRange, ramStart) &&
-        OotPsp_RangeContains(sOotPspLastNativeAssetRange->ramStart, sOotPspLastNativeAssetRange->ramEnd, ramStart, ramEnd)) {
-        return sOotPspLastNativeAssetRange;
+    if (OotPsp_IsNativeLoadedAssetByteRange(sNativeRangeHints.LastNativeAssetRange, ramStart) &&
+        OotPsp_RangeContains(sNativeRangeHints.LastNativeAssetRange->ramStart, sNativeRangeHints.LastNativeAssetRange->ramEnd, ramStart, ramEnd)) {
+        return sNativeRangeHints.LastNativeAssetRange;
     }
 
     for (i = 0; i < OOT_PSP_NATIVE_ASSET_RANGE_CACHE_COUNT; i++) {
-        const OotPspLoadedAssetRange* range = sOotPspNativeAssetRangeCache[i];
+        const OotPspLoadedAssetRange* range = sNativeRangeHints.NativeAssetRangeCache[i];
 
         if (OotPsp_IsNativeLoadedAssetByteRange(range, ramStart) &&
             OotPsp_RangeContains(range->ramStart, range->ramEnd, ramStart, ramEnd)) {
-            sOotPspLastNativeAssetRange = range;
+            sNativeRangeHints.LastNativeAssetRange = range;
             return range;
         }
     }
@@ -2281,7 +2291,7 @@ s32 OotPsp_GetNativeExternalTextureMappingRange(const void* ptr, uintptr_t* ramS
 
         OotPsp_RememberNativeTextureRange(range);
         OotPsp_RememberNativeByteRange(range, ram);
-        sOotPspLastNativeTextureRange = range;
+        sNativeRangeHints.LastNativeTextureRange = range;
         *ramStart = range->ramStart;
         *ramEnd = range->ramEnd;
         return true;
@@ -2306,7 +2316,7 @@ s32 OotPsp_GetNativeExternalTextureMappingRange(const void* ptr, uintptr_t* ramS
 
         OotPsp_RememberNativeAssetRange(range);
         OotPsp_RememberNativeByteRange(range, ram);
-        sOotPspLastNativeAssetRange = range;
+        sNativeRangeHints.LastNativeAssetRange = range;
         *ramStart = range->ramStart;
         *ramEnd = range->ramEnd;
         return true;
@@ -2350,7 +2360,7 @@ s32 OotPsp_GetNativeExternalTextureRangeStart(const void* ptr, size_t size, uint
             (range->serial != 0) && OotPsp_RangeContains(range->ramStart, range->ramEnd, ramStart, ramEnd)) {
             OotPsp_RememberNativeTextureRange(range);
             OotPsp_RememberNativeByteRange(range, ramStart);
-            sOotPspLastNativeTextureRange = range;
+            sNativeRangeHints.LastNativeTextureRange = range;
             *rangeStart = range->ramStart;
             return true;
         }
@@ -2372,7 +2382,7 @@ s32 OotPsp_GetNativeExternalTextureRangeStart(const void* ptr, size_t size, uint
             OotPsp_RangeContains(range->ramStart, range->ramEnd, ramStart, ramEnd)) {
             OotPsp_RememberNativeAssetRange(range);
             OotPsp_RememberNativeByteRange(range, ramStart);
-            sOotPspLastNativeAssetRange = range;
+            sNativeRangeHints.LastNativeAssetRange = range;
             *rangeStart = range->ramStart;
             return true;
         }
@@ -2446,7 +2456,7 @@ s32 OotPsp_MapNativeExternalTextureByte(const void* ptr, const void** mapped) {
 
         OotPsp_RememberNativeAssetRange(range);
         OotPsp_RememberNativeByteRange(range, ram);
-        sOotPspLastNativeAssetRange = range;
+        sNativeRangeHints.LastNativeAssetRange = range;
         return OotPsp_MapNativeExternalTextureByteInRange(range, ram, mapped);
     }
 

@@ -23,6 +23,7 @@ code = r'''
 #include <math.h>
 #include <string.h>
 #define TARGET_PSP 1
+#define GFX_PSP_GE 1
 #define G_TEXTURE_IMAGE_FRAC 2
 #define G_TX_RENDERTILE 0
 #define G_TX_NOMASK 0

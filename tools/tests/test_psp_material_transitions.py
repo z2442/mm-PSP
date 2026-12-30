@@ -28,8 +28,14 @@ code = r'''
 #include <stdlib.h>
 #include <string.h>
 #define TARGET_PSP 1
+#define G_TEXTURE_IMAGE_FRAC 2
+#define G_TX_CLAMP 2
+#define G_TX_NOMASK 0
+#define OOT_PSP_ZONE(z) ((void)0)
+#define gfx_import_texture_on_me(tile) false
+#define GFX_PSP_GE 1
 ''' + constants + r'''
-typedef struct { uint8_t fmt,siz;uint32_t cms,cmt,masks,maskt; } TextureTileState;
+typedef struct { uint8_t fmt,siz;uint32_t cms,cmt,masks,maskt;uint16_t uls,ult,lrs,lrt; } TextureTileState;
 struct TextureHashmapNode { unsigned texture_id;bool linear_filter;uint32_t cms,cmt,masks,maskt; } nodes[2];
 static struct {
     struct TextureHashmapNode* textures[2];
@@ -81,7 +87,7 @@ static void gfx_scegu_upload_shadow_mask(int tile,unsigned id,const void* mask) 
     assert(id==nodes[tile].texture_id && mask);uploaded_texture(tile);
 }
 '''
-code += function('import_texture')
+code += function('gfx_texture_tile_span') + function('gfx_tile_sampler_mode') + function('import_texture')
 code += r'''
 static void prepare(int active_texture) {
     const bool backend_state_dirty=false,material_texture=false,flame_texture_atlas=false,linear_filter=false;

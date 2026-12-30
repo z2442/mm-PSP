@@ -10,9 +10,22 @@ PSP_SDK := $(shell psp-config -p 2>/dev/null)
 PSP_PREFIX := $(shell psp-config -P 2>/dev/null)
 PSP_CC := psp-gcc
 PSP_AR := psp-ar
-# Use the shared backend's Media Engine mixer by default. It retains the
-# Allegrex fallback when ME startup or a submitted job cannot complete.
+# The audio worker hosts the default ME renderer. Disabling the worker
+# also selects Allegrex rendering. The worker can run without ME rendering.
 PSP_AUDIO_MEDIA_ENGINE ?= 1
+PSP_ME_RENDER ?= $(PSP_AUDIO_MEDIA_ENGINE)
+PSP_ZONE_PROFILE ?= 0
+PSP_LINK_SCRIPT := $(PSP_SDK)/lib/linkfile.prx
+ifeq ($(PSP_ME_RENDER),1)
+ifneq ($(PSP_AUDIO_MEDIA_ENGINE),1)
+$(error PSP_ME_RENDER=1 requires PSP_AUDIO_MEDIA_ENGINE=1)
+endif
+PSP_LINK_SCRIPT := $(PSP_BUILD_DIR)/linkfile.merender
+$(PSP_LINK_SCRIPT): $(PSP_SDK)/lib/linkfile.prx tools/psp_me_render_ld.py
+	@mkdir -p $(dir $@)
+	$(PYTHON) tools/psp_me_render_ld.py $< $@
+$(PSP_BUILD_DIR)/backend/gfx/gfx_fast3d.o: PSP_CFLAGS += -fno-jump-tables -DOOT_PSP_NATIVE_MESH_ENTRIES=0
+endif
 # Normal builds emit interfaces and zero storage; the PSP creates all assets.
 # Maintainers can rebuild a reference from extracted MM assets with this set to 0.
 MM_PSP_ROM_INDEPENDENT ?= 1
@@ -52,6 +65,8 @@ PSP_COMMON_DEFINES := \
 	-DTARGET_PSP=1 \
 	-DMML_VERSION=MML_VERSION_MM \
 	-DMM_PSP_ROM_INDEPENDENT=$(MM_PSP_ROM_INDEPENDENT) \
+	-DOOT_PSP_ME_RENDER=$(PSP_ME_RENDER) \
+	-DOOT_PSP_ZONE_PROFILE=$(PSP_ZONE_PROFILE) \
 	-DOOT_PSP_AUDIO_HARDWARE_SRC=$(PSP_AUDIO_HARDWARE_SRC) \
 	-DOOT_PSP_AUDIO_MEDIA_ENGINE=$(PSP_AUDIO_MEDIA_ENGINE) \
 	-DOOT_PSP_AUDIO_SOURCE_FREQUENCY=32000 \
@@ -96,6 +111,9 @@ PSP_CFLAGS := -G0 -O2 -g3 -std=gnu11 -Wall -Wextra \
 	$(PSP_COMMON_DEFINES) $(PSP_COMMON_INCLUDES)
 
 PSP_BACKEND_SOURCES := \
+	$(PSP_BACKEND_ROOT)/gfx/gfx_psp_me_tex.c \
+	$(PSP_BACKEND_ROOT)/oot_psp_me_render.c \
+	$(PSP_BACKEND_ROOT)/oot_psp_zone_profile.c \
 	$(PSP_BACKEND_ROOT)/gfx/gfx_cc.c \
 	$(PSP_BACKEND_ROOT)/gfx/gfx_fast3d.c \
 	$(PSP_BACKEND_ROOT)/gfx/gfx_psp_submit.c \
@@ -251,7 +269,7 @@ PSP_BACKEND_DEPS := $(PSP_BACKEND_OBJECTS:.o=.d) $(PSP_PLATFORM_OBJECTS:.o=.d) $
 
 PSP_LIBS := -L$(PSP_SDK)/lib -L$(PSP_PREFIX)/lib -lme-core -lpspdmac -lintrafont -lpspgu -lpspgum -ljpeg -lz \
 	-lpspdisplay -lpspge -lpspfpu -lpspctrl -lpsppower -lpspaudio -lpspdebug -lpspkubridge
-PSP_LDFLAGS := -specs=$(PSP_SDK)/lib/prxspecs -Wl,-q,-T$(PSP_SDK)/lib/linkfile.prx \
+PSP_LDFLAGS := -specs=$(PSP_SDK)/lib/prxspecs -Wl,-q,-T$(PSP_LINK_SCRIPT) \
 	-Wl,-zmax-page-size=128 -Wl,--gc-sections -Wl,-u,module_info \
 	-Wl,-u,sceKernelChangeThreadPriority -Wl,-u,ootPspDveImport -Wl,-u,ootPspMeKcallImport \
 	$(PSP_SDK)/lib/prxexports.o $(PSP_LIBS)
@@ -260,6 +278,8 @@ ifeq ($(MM_PSP_ROM_INDEPENDENT),1)
 PSP_LDFLAGS := -Wl,-T,src/port/psp/mm_psp_placeholders.ld $(PSP_LDFLAGS)
 $(PSP_BASE_ELF) $(PSP_ELF): src/port/psp/mm_psp_placeholders.ld
 endif
+
+$(PSP_BASE_ELF) $(PSP_ELF): $(PSP_LINK_SCRIPT)
 
 psp-port: $(PSP_PBP) $(PSP_DVEMGR_PRX)
 	@echo "MM PSP port is up to date: $(PSP_PBP) and $(PSP_DVEMGR_PRX)"
@@ -314,6 +334,8 @@ $(PSP_BUILD_DIR)/backend/oot_psp_me_suspend.o: $(PSP_BACKEND_ROOT)/oot_psp_me_su
 		-I$(PSP_SDK)/include -I$(PSP_PREFIX)/include -o $@ $<
 
 $(PSP_BUILD_DIR)/backend/gfx/gfx_fast3d.o \
+$(PSP_BUILD_DIR)/backend/oot_psp_me_render.o \
+$(PSP_BUILD_DIR)/backend/gfx/gfx_psp_me_tex.o \
 $(PSP_BUILD_DIR)/backend/oot_psp_audio_backend.o \
 $(PSP_BUILD_DIR)/backend/oot_psp_mixer.o \
 $(PSP_BUILD_DIR)/src/audio/lib/playback.o \

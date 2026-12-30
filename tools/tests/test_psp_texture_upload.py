@@ -22,7 +22,7 @@ class TextureUploadTest(unittest.TestCase):
 static int texman_buffer_is_readable(const void* p, unsigned int size) {return p && size;}
 ''' + source[end:]
         start = source.index('static void swizzle_fast(')
-        end = source.index('int texman_inited(', start)
+        end = source.index('static unsigned char *texman_me_staging(', start)
         source = source[:start] + '''
 static void swizzle_fast(unsigned char* dst, const unsigned char* src, unsigned int w, unsigned int h) {
  memcpy(dst,src,w*h);
@@ -44,6 +44,12 @@ static void swizzle_fast(unsigned char* dst, const unsigned char* src, unsigned 
 #define GU_TRUE 1
 #define GU_FALSE 0
 #define OotPsp_MemcpyVfpu memcpy
+#include <stdbool.h>
+#include <stdlib.h>
+bool gfx_psp_me_tex_cpu_write_conflicts(const void* p, size_t size) {return false;}
+void gfx_scegu_sync_texture_cache(void) {assert(0);}
+void* gfx_psp_submit_alloc_vertices(size_t size) {abort();}
+void gfx_psp_submit_emit_copy(const void* src, void* dst, size_t size) {abort();}
 static unsigned int mode, texWidth, texHeight, modeCalls, flushes;
 static const void* texAddress;
 static void sceKernelDcacheWritebackRange(void* p, unsigned int size) {}
@@ -89,7 +95,7 @@ int main(void) {
             path.write_text(mock + source + body)
             executable = path.with_suffix('')
             subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', '-fsanitize=undefined',
-                            '-I', str(GFX), str(path), '-o', str(executable)], check=True)
+                            '-I', str(GFX), '-I', str(GFX.parent), str(path), '-o', str(executable)], check=True)
             subprocess.run([str(executable)], check=True)
 
 

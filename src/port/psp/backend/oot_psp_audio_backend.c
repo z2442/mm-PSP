@@ -6,6 +6,8 @@
 #include "oot_psp_asset_loader.h"
 #include "oot_psp_audio_commands.h"
 #include "oot_psp_me_entry.h"
+#include "gfx/gfx_psp_me_tex.h"
+#include "oot_psp_me_render.h"
 #include "oot_psp_mixer.h"
 
 #include <me-core-mapper/me-core.h>
@@ -397,6 +399,74 @@ static s32 OotPspAudioBackend_MeJobIsRunning(void) {
 #define AUDIO_DIAG_INCREMENT(variable) ((void)0)
 #endif
 
+/* One pending audio job on the ME, if any. The worker loop calls this between
+ * other work; an ME-rendered frame also calls it between display-list commands
+ * (OotPspMeRender_Yield), so audio never waits for a whole frame. */
+__attribute__((noinline)) int OotPspAudioBackend_MeServiceAudio(void) {
+    if ((sAudioMeState == OOT_PSP_AUDIO_ME_STATE_RUN) ||
+        (sAudioMeState == OOT_PSP_AUDIO_ME_STATE_SYNTH_RUN)) {
+        Acmd* cmdList = (Acmd*)(uintptr_t)sAudioMeCmdList;
+        s32 cmdCount = (s32)sAudioMeCmdCount;
+        const void* privateOutput = (const void*)(uintptr_t)sAudioMeQueueSrc;
+        u32 privateOutputBytes = sAudioMeQueueFrames * OOT_PSP_AUDIO_CHANNELS * sizeof(s16);
+
+        sAudioMeProgress = 1;
+#if OOT_PSP_WAKE_DIAGNOSTICS
+        OotPspAudioBackend_RecordMeCpuState();
+#endif
+        if (sAudioMeState == OOT_PSP_AUDIO_ME_STATE_SYNTH_RUN) {
+            /* Command construction follows Allegrex sequence/control
+             * preparation. Refresh only its shared inputs, then publish a
+             * complete list before the mixer is allowed to consume it. */
+            OotPspAudioSynth_MeInvalidateState();
+            sAudioMeProgress = 2;
+            AudioSynth_BuildCommandListMe(cmdList, &cmdCount, (s16*)privateOutput,
+                                          sAudioMeQueueFrames);
+            OotPspAudioSynth_MeWritebackState();
+            OotPspAudioBackend_MeWritebackRange(cmdList, cmdCount * sizeof(*cmdList));
+            meLibSync();
+            sAudioMeCmdCount = (u32)cmdCount;
+            meLibSync();
+            sAudioMeProgress = 3;
+        }
+        OotPspAudioBackend_MeInvalidateInputs(cmdList, cmdCount, privateOutput, privateOutputBytes);
+        sAudioMeProgress = 4;
+        OotPspMixer_ExecuteCommandListMe(cmdList, cmdCount, OOT_PSP_AUDIO_ME_OPCODE_PROFILE,
+                                        &sAudioMeProgress);
+        if (sAudioMeQueueFrames != 0) {
+            sAudioMeProgress = 5;
+            /* A_SAVEBUFF just produced this PCM in the ME cache. Copy it
+             * into the ring before writeback instead of flushing and
+             * immediately reloading the same samples. */
+            OotPspAudioBackend_MeQueueBuffer(false);
+        }
+        sAudioMeProgress = 6;
+        OotPspAudioBackend_MeWritebackOutputs(cmdList, cmdCount, privateOutput, privateOutputBytes);
+        if (sAudioMeState == OOT_PSP_AUDIO_ME_STATE_SYNTH_RUN) {
+            /* The private AI buffer may be reused by either processor on
+             * a later frame. Publish it without flushing ME-owned mixer
+             * caches that Allegrex never touches. */
+            OotPspAudioBackend_MeWritebackRange(privateOutput, privateOutputBytes);
+        }
+        meLibSync();
+        sAudioMeState = OOT_PSP_AUDIO_ME_STATE_IDLE;
+        meLibSync();
+        if (sAudioMeCompletionInterruptEnabled) {
+            meLibSendExternalSoftInterrupt();
+        }
+        return 1;
+    }
+    if (sAudioMeState == OOT_PSP_AUDIO_ME_STATE_QUEUE_BUFFER) {
+        sAudioMeProgress = 1;
+        OotPspAudioBackend_MeQueueBuffer(true);
+        sAudioMeProgress = 2;
+        meLibSync();
+        sAudioMeState = OOT_PSP_AUDIO_ME_STATE_IDLE;
+        return 1;
+    }
+    return 0;
+}
+
 __attribute__((noinline, aligned(4))) void OotPspAudioBackend_RunMe(void) {
     /* The sample's simple reset handler needs no context-save interrupt.
      * Completion interrupts travel in the other direction, to Allegrex. */
@@ -428,70 +498,34 @@ __attribute__((noinline, aligned(4))) void OotPspAudioBackend_RunMe(void) {
     meLibSync();
     sAudioMeState = OOT_PSP_AUDIO_ME_STATE_IDLE;
     meLibSync();
+    /* Idle time renders frames and converts renderer textures; audio is
+     * checked between (and inside) those jobs. */
+    gfx_psp_me_tex_me_online();
+#if OOT_PSP_ME_RENDER
+    /* The SDK sets the stack at the top of ME-local RAM on every boot.
+     * Reserve the code here so calls further down the stack cannot reuse it. */
+    u32 renderer[OOT_PSP_ME_CODE_BYTES / sizeof(u32)] __attribute__((aligned(64)));
+    OotPspMeRender_LoadCode(renderer, sizeof(renderer));
+#endif
+    OotPspMeRender_MeOnline();
 
     while (sAudioMeState != OOT_PSP_AUDIO_ME_STATE_STOP) {
-        if ((sAudioMeState == OOT_PSP_AUDIO_ME_STATE_RUN) ||
-            (sAudioMeState == OOT_PSP_AUDIO_ME_STATE_SYNTH_RUN)) {
-            Acmd* cmdList = (Acmd*)(uintptr_t)sAudioMeCmdList;
-            s32 cmdCount = (s32)sAudioMeCmdCount;
-            const void* privateOutput = (const void*)(uintptr_t)sAudioMeQueueSrc;
-            u32 privateOutputBytes = sAudioMeQueueFrames * OOT_PSP_AUDIO_CHANNELS * sizeof(s16);
-
-            sAudioMeProgress = 1;
-#if OOT_PSP_WAKE_DIAGNOSTICS
-            OotPspAudioBackend_RecordMeCpuState();
-#endif
-            if (sAudioMeState == OOT_PSP_AUDIO_ME_STATE_SYNTH_RUN) {
-                /* Command construction follows Allegrex sequence/control
-                 * preparation. Refresh only its shared inputs, then publish a
-                 * complete list before the mixer is allowed to consume it. */
-                OotPspAudioSynth_MeInvalidateState();
-                sAudioMeProgress = 2;
-                AudioSynth_BuildCommandListMe(cmdList, &cmdCount, (s16*)privateOutput,
-                                              sAudioMeQueueFrames);
-                OotPspAudioSynth_MeWritebackState();
-                OotPspAudioBackend_MeWritebackRange(cmdList, cmdCount * sizeof(*cmdList));
-                meLibSync();
-                sAudioMeCmdCount = (u32)cmdCount;
-                meLibSync();
-                sAudioMeProgress = 3;
-            }
-            OotPspAudioBackend_MeInvalidateInputs(cmdList, cmdCount, privateOutput, privateOutputBytes);
-            sAudioMeProgress = 4;
-            OotPspMixer_ExecuteCommandListMe(cmdList, cmdCount, OOT_PSP_AUDIO_ME_OPCODE_PROFILE,
-                                            &sAudioMeProgress);
-            if (sAudioMeQueueFrames != 0) {
-                sAudioMeProgress = 5;
-                /* A_SAVEBUFF just produced this PCM in the ME cache. Copy it
-                 * into the ring before writeback instead of flushing and
-                 * immediately reloading the same samples. */
-                OotPspAudioBackend_MeQueueBuffer(false);
-            }
-            sAudioMeProgress = 6;
-            OotPspAudioBackend_MeWritebackOutputs(cmdList, cmdCount, privateOutput, privateOutputBytes);
-            if (sAudioMeState == OOT_PSP_AUDIO_ME_STATE_SYNTH_RUN) {
-                /* The private AI buffer may be reused by either processor on
-                 * a later frame. Publish it without flushing ME-owned mixer
-                 * caches that Allegrex never touches. */
-                OotPspAudioBackend_MeWritebackRange(privateOutput, privateOutputBytes);
-            }
-            meLibSync();
-            sAudioMeState = OOT_PSP_AUDIO_ME_STATE_IDLE;
-            meLibSync();
-            if (sAudioMeCompletionInterruptEnabled) {
-                meLibSendExternalSoftInterrupt();
-            }
-        } else if (sAudioMeState == OOT_PSP_AUDIO_ME_STATE_QUEUE_BUFFER) {
-            sAudioMeProgress = 1;
-            OotPspAudioBackend_MeQueueBuffer(true);
-            sAudioMeProgress = 2;
-            meLibSync();
-            sAudioMeState = OOT_PSP_AUDIO_ME_STATE_IDLE;
-        } else {
-            meLibDelayPipeline();
+        if (OotPspAudioBackend_MeServiceAudio() || OotPspMeRender_MePoll() || gfx_psp_me_tex_me_poll()) {
+            continue;
+        }
+        /* Uncached mailbox reads every few cycles keep the shared bus
+         * busy and slow Allegrex (measured in mupen-psp's ME renderer).
+         * Re-check about every 1.5 us; audio jobs last milliseconds. */
+        meLibDelayPipeline();
+        for (u32 i = 0; i < 56; i++) {
+            __asm__ volatile("nop; nop; nop; nop; nop; nop; nop; nop");
         }
     }
 
+    /* Claimed texture jobs finished inside the loop; Allegrex takes over any
+     * job still queued once it sees the worker offline. */
+    gfx_psp_me_tex_me_offline();
+    OotPspMeRender_MeOffline();
     OotPspMixer_ShutdownVme();
     /* Publish shutdown before acknowledging it; the main CPU may then free
      * completion objects and reset the processor without a remaining writer. */
@@ -762,7 +796,6 @@ static void OotPspAudioBackend_RecordMeWriteRange(void* address, u32 size) {
 
 static void OotPspAudioBackend_WritebackMeInputs(const Acmd* cmdList, s32 cmdCount, const void* privateOutput,
                                                  u32 privateOutputBytes) {
-    void* filterLut = NULL;
     s32 i;
 
     OotPspAudioBackend_ResetMeWriteRanges();
@@ -779,13 +812,8 @@ static void OotPspAudioBackend_WritebackMeInputs(const Acmd* cmdList, s32 cmdCou
                 break;
 
             case A_FILTER:
-                if (((w0 >> 16) & 0xFF) > 1) {
-                    filterLut = (void*)(uintptr_t)w1;
-                } else {
+                if (((w0 >> 16) & 0xFF) <= 1) {
                     OotPspAudioBackend_RecordMeWriteRange((void*)(uintptr_t)w1, sizeof(ADPCM_STATE));
-                    if (filterLut != NULL) {
-                        OotPspAudioBackend_RecordMeWriteRange(filterLut, 8 * sizeof(s16));
-                    }
                 }
                 break;
 
@@ -814,7 +842,6 @@ static void OotPspAudioBackend_WritebackMeInputs(const Acmd* cmdList, s32 cmdCou
 
 static void OotPspAudioBackend_MeInvalidateInputs(const Acmd* cmdList, s32 cmdCount, const void* privateOutput,
                                                   u32 privateOutputBytes) {
-    void* filterLut = NULL;
     s32 i;
 
     OotPspAudioBackend_MeInvalidateRange(cmdList, cmdCount * sizeof(Acmd));
@@ -833,13 +860,9 @@ static void OotPspAudioBackend_MeInvalidateInputs(const Acmd* cmdList, s32 cmdCo
 
             case A_FILTER:
                 if (((w0 >> 16) & 0xFF) > 1) {
-                    filterLut = (void*)(uintptr_t)w1;
-                    OotPspAudioBackend_MeInvalidateRange(filterLut, 8 * sizeof(s16));
+                    OotPspAudioBackend_MeInvalidateRange((void*)(uintptr_t)w1, FILTER_SIZE);
                 } else {
                     OotPspAudioBackend_MeInvalidateRange((void*)(uintptr_t)w1, sizeof(ADPCM_STATE));
-                    if (filterLut != NULL) {
-                        OotPspAudioBackend_MeInvalidateRange(filterLut, 8 * sizeof(s16));
-                    }
                 }
                 break;
 
@@ -880,7 +903,6 @@ static void OotPspAudioBackend_MeInvalidateInputs(const Acmd* cmdList, s32 cmdCo
 
 static void OotPspAudioBackend_MeWritebackOutputs(const Acmd* cmdList, s32 cmdCount, const void* privateOutput,
                                                   u32 privateOutputBytes) {
-    void* filterLut = NULL;
     s32 i;
 
     for (i = 0; i < cmdCount; i++) {
@@ -895,13 +917,8 @@ static void OotPspAudioBackend_MeWritebackOutputs(const Acmd* cmdList, s32 cmdCo
                 break;
 
             case A_FILTER:
-                if (((w0 >> 16) & 0xFF) > 1) {
-                    filterLut = (void*)(uintptr_t)w1;
-                } else {
+                if (((w0 >> 16) & 0xFF) <= 1) {
                     OotPspAudioBackend_MeWritebackRange((void*)(uintptr_t)w1, sizeof(ADPCM_STATE));
-                    if (filterLut != NULL) {
-                        OotPspAudioBackend_MeWritebackRange(filterLut, 8 * sizeof(s16));
-                    }
                 }
                 break;
 
@@ -923,7 +940,6 @@ static void OotPspAudioBackend_MeWritebackOutputs(const Acmd* cmdList, s32 cmdCo
 static void OotPspAudioBackend_InvalidateMeWritesFromCommands(const Acmd* cmdList, s32 cmdCount,
                                                               const void* privateOutput,
                                                               u32 privateOutputBytes) {
-    void* filterLut = NULL;
     s32 i;
 
     for (i = 0; i < cmdCount; i++) {
@@ -938,13 +954,8 @@ static void OotPspAudioBackend_InvalidateMeWritesFromCommands(const Acmd* cmdLis
                 break;
 
             case A_FILTER:
-                if (((w0 >> 16) & 0xFF) > 1) {
-                    filterLut = (void*)(uintptr_t)w1;
-                } else {
+                if (((w0 >> 16) & 0xFF) <= 1) {
                     OotPspAudioBackend_InvalidateRange((void*)(uintptr_t)w1, sizeof(ADPCM_STATE));
-                    if (filterLut != NULL) {
-                        OotPspAudioBackend_InvalidateRange(filterLut, 8 * sizeof(s16));
-                    }
                 }
                 break;
 
@@ -1449,7 +1460,9 @@ static void OotPspAudioBackend_SubmitCommandsInternal(const Acmd* cmdList, s32 c
         queueFrames = 0;
     }
 
-    if (!sAudioMeInitialized) {
+    /* MM submits prebuilt commands. Keep the ME free for the frame when
+     * the render driver owns it, just as in the synthesis path below. */
+    if (!sAudioMeInitialized || OotPspMeRender_IsActive()) {
         AUDIO_DIAG_INCREMENT(sAudioDiagnosticCpuMixes);
 #if defined(OOTDEBUG)
         sAudioProfileCpuMixes++;
@@ -1550,13 +1563,10 @@ void OotPspAudioBackend_SubmitSynthesis(Acmd* cmdList, s16* aiBuffer, s32 aiFram
         return;
     }
 
-    if (!sAudioMeInitialized) {
-        OotPspAudioBackend_RunSynthesisCpu(cmdList, aiBuffer, aiFrames, queueWritePos);
-        OotPspAudioBackend_UnlockMe();
-        return;
-    }
-
-    if (!AudioSynth_CanBuildCommandsOnMe()) {
+    /* A synthesis job on the ME interrupts display-list translation. While
+     * it renders, use the AudioGen thread to build and mix in parallel.
+     * The wait above retires any previous ME job before changing owners. */
+    if (!sAudioMeInitialized || OotPspMeRender_IsActive() || !AudioSynth_CanBuildCommandsOnMe()) {
         OotPspAudioBackend_RunSynthesisCpu(cmdList, aiBuffer, aiFrames, queueWritePos);
         OotPspAudioBackend_UnlockMe();
         return;

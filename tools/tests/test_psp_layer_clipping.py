@@ -35,6 +35,10 @@ preamble = r'''
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#define GFX_PSP_GE 1
+#define G_TX_CLAMP 2
+#define G_TEXTURE_IMAGE_FRAC 2
+#define OOT_PSP_ZONE(z) ((void)0)
 #define GFX_DL_HANDLER
 #define MAX_BUFFERED 16
 #define G_TX_NOMASK 0
@@ -45,10 +49,10 @@ preamble = r'''
 #define SHADER_OPT_DEPTH_ONLY (1U<<31)
 '''
 declarations = section("struct RGBA {", "struct XYWidthHeight {")
-declarations += section("struct LoadedVertex {", "#if defined(TARGET_PSP)\ntypedef char LoadedVertex")
+declarations += section("struct LoadedVertex {", "#if GFX_PSP_GE\ntypedef char LoadedVertex")
 declarations += section("struct ColorCombiner {", "#define COLOR_COMBINER_CACHE_SET_COUNT")
 declarations += section("struct TriPipelineState {", "static struct RSP {")
-clipping = section("// Bits for clipping", "static inline float vec3_dot(")
+clipping = function("gfx_clip_lerp_byte") + function("gfx_clip_intersect_scalar") + function("gfx_clip_to_hyperplane_scalar") + section("// Bits for clipping", "static inline float vec3_dot(")
 clipping += section("static inline float vec4_dot(", "static struct LoadedVertex temp_a[12];")
 clipping += section("static struct LoadedVertex temp_a[12];", "static void gfx_flush(void) {")
 # Select the portable clipper above, then compile the production PSP emit/flush.
@@ -85,6 +89,13 @@ static void draw(float* data,size_t bytes,size_t tris) {
     counts[calls]=tris*3;biases[calls]=appliedBias;
     memcpy(captured[calls++],data,bytes);
 }
+static psp_fast_t arena[2][GFX_BATCH_VERTEX_CAPACITY];
+void* gfx_scegu_reserve_batch_vertices(size_t bytes) { assert(bytes<=sizeof(arena[0])); return arena[0]; }
+void gfx_scegu_draw_batch_triangles(const void* p,size_t bytes,size_t tris) { draw((float*)p,bytes,tris); }
+void* gfx_scegu_copy_batch_vertices(const void* p,size_t bytes) {
+    assert(bytes<=sizeof(arena[1])); return memcpy(arena[1],p,bytes);
+}
+void gfx_scegu_draw_copied_triangles(const void* p,size_t tris) { draw((float*)p,tris*3*sizeof(psp_fast_t),tris); }
 static void multiply(float* data,size_t bytes,size_t tris) { multiplyCalls++;draw(data,bytes,tris); }
 static void select_texture(int slot,unsigned id) { assert(id==textures[slot].texture_id);selected=id; }
 static void set_alpha(bool enabled) { (void)enabled; }
@@ -106,14 +117,14 @@ static struct {
 preparation = section("static inline uint32_t gfx_texture_tile_span(",
                       "static inline bool gfx_texture_axis_needs_mirror(")
 preparation += section("static inline float gfx_texture_shift_scale(",
-                       "#if defined(TARGET_PSP)\nstatic void gfx_prepare_flame_atlas_coord_state(")
+                       "#if GFX_PSP_GE\nstatic void gfx_prepare_flame_atlas_coord_state(")
 emission = "".join(function(name) for name in (
     "gfx_get_vertex_color", "gfx_color_mul_channel", "gfx_arrow_shimmer_alpha",
     "gfx_color_mul_env", "gfx_color_mul_prim", "gfx_two_texture_blend_pass_alphas",
     "gfx_get_vertex_rgba", "gfx_get_constant_vertex_rgba", "gfx_initialize_fog_prefix",
     "gfx_emit_general_vertices", "gfx_flush"))
 classify = "static void classify(struct LoadedVertex* d) {\nfloat x=d->_x,y=d->_y,z=d->_z,w=d->_w;\n"
-classify += section("        uint32_t clipRej = 0;", "\n#if !defined(TARGET_PSP)\n        d->x = model_vec[0];") + "}\n"
+classify += section("        uint32_t clipRej = 0;", "\n#if !GFX_PSP_GE\n        d->x = model_vec[0];") + "}\n"
 tests = r'''
 static float nearPlane;
 static unsigned rejectedPlanes;
@@ -182,7 +193,7 @@ int main(void) {
             {.x=pan+400,.y=600,.z=pose==0 ? -500 : -5000},
             {.x=pan-400,.y=600,.z=pose==0 ? -500 : -5000}};
         for (unsigned i=0;i<4;i++) project(&quad[i]);
-        buf_num_vert=buf_vbo_len=0;
+        buf_vbo=arena[0];buf_num_vert=buf_vbo_len=0;
         memset(buf_vbo_tex1,0x7f,sizeof(buf_vbo_tex1));
         for (unsigned triangle=0;triangle<2;triangle++) {
             struct LoadedVertex* input[]={&quad[0],&quad[triangle+1],&quad[triangle+2]};

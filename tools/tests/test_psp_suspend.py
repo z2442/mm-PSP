@@ -630,6 +630,18 @@ static void meLibDelayPipeline(void) {
     else if(entryTest==2) {assert(sAudioMeState==OOT_PSP_AUDIO_ME_STATE_HALTED);longjmp(halted,2);}
     else assert(0);
 }
+// Renderer texture jobs share the worker loop; none are queued here. The
+// worker announces itself before polling and retracts before halting.
+static int meTexOnline;
+static void gfx_psp_me_tex_me_online(void) {meTexOnline=1;}
+static void gfx_psp_me_tex_me_offline(void) {assert(meTexOnline);meTexOnline=0;}
+static int gfx_psp_me_tex_me_poll(void) {assert(meTexOnline);return 0;}
+// ME frames share the worker loop too; none are queued here.
+static int meRenderOnline;
+static void OotPspMeRender_MeOnline(void) {meRenderOnline=1;}
+static void OotPspMeRender_MeOffline(void) {assert(meRenderOnline);meRenderOnline=0;}
+static int OotPspMeRender_MePoll(void) {assert(meRenderOnline);return 0;}
+int OotPspAudioBackend_MeServiceAudio(void);
 // Model the leaf assembly cache reset; the linked-code test verifies its
 // opcodes and that it cannot touch a live C stack or call a writeback helper.
 static void meLibOnProcess(void) {
@@ -676,8 +688,12 @@ static void OotPspAudioBackend_ResetMeWriteRanges(void) {}
 static void OotPspAudioBackend_LockMe(void) {assert(liveLock && !lockDepth);lockDepth=1;}
 static void OotPspAudioBackend_UnlockMe(void) {assert(lockDepth==1);lockDepth=0;}
 static u32 OotPspAudioBackend_FreeFrames(void) {return 1024;}
+static int renderActive;
+static int OotPspMeRender_IsActive(void) {return renderActive;}
 static void OotPspAudioBackend_RunSynthesisCpu(Acmd* commands,s16* output,s32 frames,u32 writePos) {
-    (void)commands;(void)output;(void)frames;(void)writePos;cpuBuilds++;assert(0);
+    assert(renderActive && lockDepth && !sAudioMeCommandPending);
+    assert(commands && output && frames==8 && writePos==sAudioWritePos);
+    cpuBuilds++;
 }
 static int AudioSynth_CanBuildCommandsOnMe(void) {return 1;}
 static void OotPspAudioSynth_WritebackMeState(void) {assert(lockDepth==1);synthPublishes++;}
@@ -725,6 +741,15 @@ int main(void) {
         assert(mixerInits==1 && synthInits==1 && mixerShutdowns==1);
     }
     entryTest=0;
+    // The ME stays online to draw while AudioGen handles the complete job.
+    reset(1);renderActive=1;
+    {
+        Acmd commands[2]={0};s16 pcm[16]={0};
+        OotPspAudioBackend_SubmitSynthesis(commands,pcm,8);
+        assert(cpuBuilds==1 && !lockDepth && !sAudioMeCommandPending);
+        assert(!synthPublishes && !fallbackCalls && sAudioMeInitialized);
+    }
+    renderActive=0;
     reset(1);sAudioMeLibraryInitialized=0;sAudioMeBootStarted=0;
     assert(OotPspAudioBackend_BootMe()==0 && bridgeLoads==1 && resets==1);
     assert(OotPspAudioBackend_BootMe()==0 && bridgeLoads==1 && resets==1);
@@ -1067,7 +1092,8 @@ with tempfile.TemporaryDirectory(prefix='oot-suspend-') as temp:
     directory = Path(temp)
     run(directory, 'assets', asset_stubs + asset_functions + asset_tests)
     run(directory, 'coordinator', coordinator_stubs + coordinator + coordinator_tests)
-    run(directory, 'audio', audio_stubs + function(audio_source, 'OotPspAudioBackend_RunMe') +
+    run(directory, 'audio', audio_stubs + function(audio_source, 'OotPspAudioBackend_MeServiceAudio') +
+        function(audio_source, 'OotPspAudioBackend_RunMe') +
         function(audio_source, 'OotPspAudioBackend_EnsureMeLockSema') +
         function(audio_source, 'OotPspAudioBackend_MeCompletionInterrupt') +
         function(audio_source, 'OotPspAudioBackend_EnsureMeCompletionInterrupt') +

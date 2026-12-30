@@ -19,6 +19,8 @@ def function(source, name):
 
 stubs = r'''
 #include <assert.h>
+#define OOT_PSP_ZONE(zone) ((void)0) /* Release builds compile zones out. */
+#define OotPspZoneProfile_FrameRendered() ((void)0)
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -26,6 +28,7 @@ stubs = r'''
 #include <stdlib.h>
 #include <string.h>
 #define TARGET_PSP 1
+#define GFX_PSP_GE 1
 #define F3DEX_GBI_2 1
 #define OOT_PSP_NATIVE_MESH_ENTRIES 2
 static struct { bool pinned; } sNativeMeshes[OOT_PSP_NATIVE_MESH_ENTRIES];
@@ -113,6 +116,8 @@ static void* sDisplayBuffer = (void*)2;
 static int sColorBufferCount = 2, sFrameVSync, vsync = 1;
 static bool sInterlacedOutput;
 static void sceGuFinish(void) { ++finishes; }
+/* No Media Engine renderer: depth reads join the video worker as before. */
+static bool OotPspMeRender_IsActive(void) { return false; }
 static void sceGuSync(int mode, int what) {
     (void)mode; (void)what;
     pthread_mutex_lock(&mutex);

@@ -42,6 +42,8 @@ Media Engine support uses PSP Media Engine Custom Core by m-c/d (mcidclan):
 https://github.com/mcidclan/psp-media-engine-custom-core
 
 Copyright (c) 2025 m-c/d
+Copyright (c) 2026 mcidclan (m-c/d, m-cid), gu-shared-list sample adaptation
+https://github.com/mcidclan/psp-media-engine-custom-core/tree/main/samples/gu-shared-list
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
 this software and associated documentation files (the "Software"), to deal in
@@ -62,6 +64,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 HOME > Video Settings > Frame Rate selects 20 FPS (default) or 60 FPS.
+Aspect Ratio offers 4:3, 16:9 widescreen and 16:9 Stretch. Stretch expands the
+original world view horizontally while retaining HUD proportions.
 Select Save video.ini to keep the setting. Game logic retains its original
 update rate; 60 FPS adds interpolated presentations. LCD/240p use triple
 buffering; 480i/480p keep double buffering to fit VRAM. Actual FPS depends on

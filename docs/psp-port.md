@@ -2,8 +2,8 @@
 
 The PSP port runs MM's native game code with a vendored Allegrex/libultra,
 F3DEX2/GU renderer, audio mixer, controls, video output, and HOME menu from
-[z2442/oot-PSP](https://github.com/z2442/oot-PSP). The shared backend was updated
-through `d4ad96c045d39e18a80f7a1f5d7f8fdba9621d38` (November 10, 2026).
+[z2442/oot-PSP](https://github.com/z2442/oot-PSP). Shared PSP changes were adapted
+through `a7121761885c90111f07644d22aac60a0b8f94ca` (December 27, 2026).
 No sibling OoT checkout is needed.
 
 MM requires PSP-2000/3000/Go expanded memory, or PPSSPP with a Slim memory
@@ -49,6 +49,9 @@ PSP/GAME/MM_PSP/
 ├── EBOOT.PBP
 ├── Plugins/dvemgr.prx
 ├── README.txt
+├── PSPSDK-LICENSE.txt
+├── THIRD-PARTY-NOTICES.txt
+├── COPYING.GPL-2.0.txt
 └── data/basrom.z64          # supplied by the user
 ```
 
@@ -81,9 +84,11 @@ projection, and native motion blur are retained. Player silhouette shadows use
 the GU stamp path; MM's fractional shadow rows are quantized to pixel rows.
 
 HOME > Video Settings offers 20 FPS (default) and 60 FPS presentation, VSync,
-LCD/TV output, and aspect ratio. Save `video.ini` to persist settings. Game logic
-keeps MM's original update interval; 60 FPS replays immutable display lists with
-matrix interpolation. Frame history resets on state/scene/room/camera changes,
+LCD/TV output, and 4:3, 16:9 or 16:9 Stretch. Stretch fills the display with the
+original world projection and preserves anchored HUD proportions. Save
+`video.ini` to persist settings. At 60 FPS the scheduler interpolates transforms,
+texture scrolls and actor effect colors between simulation ticks. It skips
+expired intermediate passes and restores the recorded commands on the final pass. Frame history resets on state/scene/room/camera changes,
 HOME, video mode changes, and sleep. Presentation waits run on a video thread.
 The shortened foreground camera plane preserves the original fog curve and
 first-person model-selection threshold.
@@ -97,6 +102,11 @@ wait for the GE. List exhaustion still fences before reusing command storage.
 Clock Town's wrapped tile bounds use 12-bit extents consistently for imports,
 mirroring, and both layers' UVs. Scrolling across zero keeps the same texture
 dimensions and allocation.
+Completed two-texture scroll phases use a bounded 1 MiB CPU pixel cache while
+reusing synchronized GPU allocations. The fairy fountain's mist uses lossless
+8-bit intensity storage; its water retains independent color and opacity.
+After one animation cycle, those layers reuse blended pixels instead of
+resampling their sources each frame.
 Texture imports invalidate the remembered draw binding because uploads and
 GPU shadow generation can select another image internally. The base texture is
 rebound after both layers are prepared. Creating a shader submits the previous
@@ -106,10 +116,25 @@ LCD uses triple buffering; TV modes use double buffering to fit VRAM. DVE output
 requires supported hardware, a cable, and `Plugins/dvemgr.prx`. The firmware font
 `flash0:/font/ltn0.pgf` supplies HOME text through intraFont, with a bitmap fallback.
 
+## Media Engine options
+
+The standard `./psp.sh` build uses the [Media Engine renderer](psp-me-render.md).
+It caches decoded combiner commands, writes batches directly into the GE
+vertex arena and [converts eligible textures](psp-me-textures.md) inline.
+
+Use `./psp.sh PSP_ME_RENDER=0` for Allegrex rendering with ME audio and texture
+conversion. Disabling the ME worker with `PSP_AUDIO_MEDIA_ENGINE=0` also selects
+Allegrex rendering. Run `./psp.sh` to restore the standard build.
+These commands use the same output directory unless you set `PSP_BUILD_DIR`.
+For sampling on Allegrex, build with `PSP_ZONE_PROFILE=1`. Press Select+L+R
+to start capturing and press again to write `mm-psp-zones.txt` beside the EBOOT.
+
 ## Audio and sleep
 
-MM synthesizes at 32 kHz. The Media Engine mixes audio commands by default,
-while MM's command-list construction remains on Allegrex. Output uses software
+MM synthesizes at 32 kHz. Allegrex builds the audio commands and mixes them
+while the ME renders. With Allegrex rendering, the ME worker handles mixing
+when available. Each voice keeps its own filter history so shared
+coefficients stay intact. Output uses software
 resampling and a normal PSP audio channel. Diagnostic overrides include:
 
 ```sh
@@ -159,6 +184,9 @@ through emission and both draw passes, checking independent UVs and identical
 positions/depth bias, including multiply materials too large for the combined
 texture cache. VFPU instruction checks also verify interpolated positions and
 UVs across all six planes. They do not emulate PSP rasterization.
+Fountain tests replay three animation cycles, checking identical phase pixels,
+no source resampling after warmup, three reused GPU allocations, cache eviction,
+independent water opacity, and invalidation after asset reloads or cache resets.
 MM's letterbox regression also runs its native bar-drawing function through the
 renderer, checking every row against the scaled scene scissor for all bar sizes
 from 0 to 32 on LCD and TV. Both use the same endpoint rounding so Z-targeting

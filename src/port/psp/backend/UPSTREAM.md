@@ -1,13 +1,21 @@
 # Vendored OoT PSP backend
 
 Source: [z2442/oot-PSP at d4ad96c045d39e18a80f7a1f5d7f8fdba9621d38](https://github.com/z2442/oot-PSP/tree/d4ad96c045d39e18a80f7a1f5d7f8fdba9621d38/src/port/psp)
-(November 10, 2026). Only committed upstream source was imported.
+(November 10, 2026), with shared PSP updates through
+[a71217618](https://github.com/z2442/oot-PSP/tree/a7121761885c90111f07644d22aac60a0b8f94ca/src/port/psp)
+on December 27, 2026.
+
+MM retains its mixed-endian asset loader and per-tile palette selection.
+Canonical sources can use ME texture conversion. The default ME renderer uses
+MM's scheduler, GU wrapper, object DMA and audio submission paths. MM's
+blur service executes on Allegrex during an ME frame. OoT-specific model
+bounds, scene benchmarks and gameplay data are excluded.
 
 MM retains its two-cycle material cache, per-tile palettes, HUD projection,
 8 MiB arena, flash saves, archive handling, 32 kHz synthesis, partition-backed
 allocations, and native motion blur. Its additional material passes use the
-new 36-byte vertex format and GE upload arena. MM still constructs audio
-commands on Allegrex and mixes them on ME.
+new 36-byte vertex format and GE upload arena. Allegrex builds and mixes audio
+commands while the ME renders.
 
 MM also restores sampler settings after fused material/effect passes and converts
 PSP RTC timestamps to N64 counter units for game deadlines. Its flash shim retains

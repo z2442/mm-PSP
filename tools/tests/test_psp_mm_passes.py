@@ -36,16 +36,13 @@ enum { GU_TRIANGLES,GU_TEXTURE_2D,GU_ALPHA_TEST,GU_EQUAL,GU_GEQUAL,GU_BLEND,
 struct ShaderProgram {int dummy;} shader;
 static struct ShaderProgram* sAppliedShader=&shader;
 static bool sDepthTestEnabled=true,sDepthWriteEnabled=true,gl_blend=true,lighting=true;
-static unsigned sTextureEnvColor=0x12345678,draws,writebacks,uploads;
+static unsigned sTextureEnvColor=0x12345678,draws,uploads;
 static uint8_t storage[4096] __attribute__((aligned(64)));
 static size_t used;
 static void* lastVertices;
 static void* gfx_scegu_upload_vertices(const void* p,size_t bytes) {
     used=(used+63)&~63U;assert(used+bytes<=sizeof(storage));void* out=storage+used;
     memcpy(out,p,bytes);used+=bytes;uploads++;return out;
-}
-static void gfx_psp_submit_writeback_vertices(void* p,size_t bytes) {
-    assert(p && bytes==108);writebacks++;
 }
 static void gfx_scegu_set_lighting(const void* p) {assert(p==NULL);lighting=false;}
 static void gfx_scegu_apply_shader(struct ShaderProgram* p) {assert(p==&shader);sAppliedShader=p;}
@@ -71,7 +68,9 @@ int main(void) {
         input[i].normal[0]=90+i;input[i].normal[1]=100+i;input[i].normal[2]=110+i;
         input[i].color=(0x20U+i)<<24|0xabcdef;
     }
-    gfx_scegu_draw_texture_multiply_triangles((float*)input,sizeof(input),1);
+    void* overlay=gfx_scegu_upload_vertices(input,sizeof(input));
+    gfx_scegu_draw_texture_multiply_triangles(overlay,sizeof(input),1);
+    assert(lastVertices==overlay);
     assert(memcmp(lastVertices,input,sizeof(input))==0);
     void* multiply=lastVertices;
     for(unsigned alpha=0;alpha<2;alpha++) {
@@ -86,8 +85,8 @@ int main(void) {
         }
         assert(memcmp(multiply,input,sizeof(input))==0);
     }
-    assert(draws==3 && uploads==3 && writebacks==2);
-    puts("MM material passes: vertex stride, unlit addition/multiplication, alpha, cache writeback and immutable uploads passed");
+    assert(draws==3 && uploads==3);
+    puts("MM material passes: vertex stride, unlit addition/multiplication, alpha, and immutable uploads passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='mm-material-passes-') as directory:

@@ -33,6 +33,11 @@ preamble = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
+typedef struct { uint8_t primR,primG,primB,alpha,envR,envG,envB; } GfxSceguVisMonoArgs;
+static void OotPspMeRender_CallMain(void (*fn)(void*), void* data, size_t size) {
+    assert(size == sizeof(GfxSceguVisMonoArgs)); fn(data);
+}
+static void gfx_scegu_sync_texture_cache(void);
 enum { GU_DIRECT,GU_DEPTH_TEST,GU_ALPHA_TEST,GU_SCISSOR_TEST,GU_TEXTURE_2D,GU_BLEND,
        GU_ADD,GU_SRC_ALPHA,GU_ONE_MINUS_SRC_ALPHA,GU_TFX_MODULATE,GU_TCC_RGB,
        GU_NEAREST,GU_CLAMP,GU_SPRITES,GU_SYNC_FINISH,GU_SYNC_WHAT_DONE,GU_GEQUAL };
@@ -280,7 +285,10 @@ with tempfile.TemporaryDirectory(prefix='mm-motion-blur-') as directory:
     path = Path(directory)
     (path / 'test.c').write_text(preamble + constants + '\n' +
                                function('gfx_scegu_start_list') +
-                               function('gfx_scegu_reserve_list_memory') + effect + tests)
+                               """static void gfx_scegu_sync_texture_cache(void) {
+                                   sceGuFinish(); sceGuSync(0,0); gfx_scegu_start_list();
+                               }
+""" + function('gfx_scegu_reserve_list_memory') + effect + tests)
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', str(path / 'test.c'), '-o', str(path / 'test')], check=True)
     subprocess.run([str(path / 'test')], check=True,

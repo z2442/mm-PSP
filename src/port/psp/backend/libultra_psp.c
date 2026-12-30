@@ -1,3 +1,4 @@
+#include "oot_psp_zone_profile.h"
 #include "ultra64.h"
 
 #include "attributes.h"
@@ -1036,6 +1037,9 @@ s32 osContStartReadData(UNUSED OSMesgQueue* mq) {
 
     memset(sControllerPads, 0, sizeof(sControllerPads));
     sceCtrlPeekBufferPositive(&pad, 1);
+#if defined(OOT_PSP_ZONE_PROFILE) && OOT_PSP_ZONE_PROFILE
+    OotPspZoneProfile_OnButtons(pad.Buttons);
+#endif
 
     sControllerPads[0].button = OotPspControls_MapButtons(pad.Buttons);
     sControllerPads[0].stick_x = OotPspControls_MapStick(pad.Lx);

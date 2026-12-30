@@ -25,9 +25,11 @@ preamble = r'''
 #include <string.h>
 #include <math.h>
 #define TARGET_PSP 1
+#define GFX_PSP_GE 1
 #define F3DEX_GBI_2 1
 #define GFX_DL_HANDLER
 #define MAX_VERTICES 64
+#define NUM_SEGMENTS 16
 #define G_VTX 1
 #define G_TRI1 5
 #define G_TRI2 6
@@ -44,8 +46,6 @@ preamble = r'''
 #define CC_0 0
 #define CC_SHADE 4
 #define PSP_NATIVE_ADDR_START 0x08800000
-#define OOT_PSP_EXTERNAL_ASSET_NATIVE 1
-#define OOT_PSP_EXTERNAL_ASSET_IMMUTABLE_MESH 4
 #define X_POS 1
 #define X_NEG 2
 #define Y_POS 4
@@ -71,21 +71,25 @@ struct TriPipelineState { bool material_texture,use_texture,use_fog,use_alpha,te
     float tex_u_scale[2],tex_v_scale[2],tex_u_bias[2],tex_v_bias[2]; struct ColorCombiner* comb; };
 struct { struct TriPipelineState tri_pipeline; } rendering_state;
 uintptr_t gSegments[16];
+#define sClipProjection rsp.P_matrix /* Projection encoding is tested by test_psp_frustum.py. */
 float sNdcAspectScale = 1;
-unsigned validation_calls, draws, transforms, generation = 1;
-bool immutable = true;
+unsigned validation_calls, draws, transforms;
+bool readable = true;
+const psp_fast_t* drawn_vertices;
 static bool gfx_hud_anchor_enabled(void) { return false; }
 static void gfx_prepare_tri_pipeline_state(bool is_2d) {(void)is_2d;}
 static void gfx_flush(void) {}
 static void gfx_apply_projection_matrix(void) {}
-static unsigned OotPsp_GetExternalAssetGeneration(void) { return generation; }
-static bool OotPsp_GetLoadedExternalAssetRangeFlags(const void* p, size_t n, uint32_t* flags) {
-    validation_calls++; *flags = immutable ? 5 : 1; return p && n;
+static bool gfx_is_valid_native_read_range(uintptr_t p, size_t n) {
+    validation_calls++; return readable && p && n;
+}
+static bool gfx_is_valid_native_dl_range(uintptr_t p, size_t n) {
+    return gfx_is_valid_native_read_range(p, n);
 }
 static void* seg_addr(uintptr_t addr) { return (void*)addr; }
 static void sceKernelDcacheWritebackRange(void* p, size_t n) { (void)p; (void)n; }
 void gfx_scegu_draw_native_mesh(const void* v, const uint16_t* i, unsigned n, const float m[4][4], uint32_t c) {
-    assert(v && i && n % 3 == 0); draws++; (void)m; (void)c;
+    assert(v && i && n % 3 == 0); drawn_vertices=v; draws++; (void)m; (void)c;
 }
 '''
 transform = function("static inline void gfx_transform_vec4(", "static inline void gfx_upload_projection_matrix(")
@@ -96,6 +100,11 @@ void gfx_transform_vertices_vfpu(struct LoadedVertex* d, const Vtx* v, uint32_t 
     float input[4] = {v->v.ob[0],v->v.ob[1],v->v.ob[2],1}, m[4], p[4];
     gfx_transform_vec4(m,s->model,input); gfx_transform_vec4(p,s->projection,m);
     d->x=m[0]; d->y=m[1]; d->z=m[2]; d->_x=p[0]; d->_y=p[1]; d->_z=p[2]; d->_w=p[3];
+}
+/* Production dispatches between the VFPU and Media Engine scalar paths. */
+static void gfx_transform_vertices(struct LoadedVertex* d, const Vtx* v, uint32_t n,
+                                   const struct GfxVfpuTransformState* s) {
+    gfx_transform_vertices_vfpu(d, v, n, s);
 }
 '''
 tests = r'''
@@ -116,10 +125,15 @@ int main(void) {
     rdp.other_mode_l=0;
     assert(gfx_native_try(&cursor)); assert(cursor==commands+2 && draws==1 && transforms==0);
     unsigned validations=validation_calls;
-    commands[1].words.w0=0x02000000; /* Poison original commands: a hit must not decode. */
+    const psp_fast_t* first_snapshot=drawn_vertices;
     rsp.modelview_matrix_stack[0][3][0]=2;
     cursor=commands; assert(gfx_native_try(&cursor));
-    assert(validation_calls==validations && transforms==0 && draws==2);
+    assert(validation_calls>validations && transforms==0 && draws==2);
+    assert(drawn_vertices==first_snapshot); /* Equal snapshots reuse compiled storage. */
+    commands[1].words.w0=0x02000000;
+    cursor=commands; assert(!gfx_native_try(&cursor)); /* Same generation, edited command. */
+    commands[1].words.w0=(G_TRI1<<24)|(2<<8)|4;
+    vertices[1].v.ob[0]=2; /* A writer cannot change a deferred load or queued GU draw. */
     gfx_native_forget(1); /* A later VTX overwrites slot 0, leaving other slots live. */
     rsp.modelview_matrix_stack[0][3][0]=5;
     gfx_native_materialize(7);
@@ -129,16 +143,28 @@ int main(void) {
     rendering_state.tri_pipeline.material_texture=true;
     cursor=commands; assert(!gfx_native_try(&cursor)); /* MM CPU-combined material keeps its own texture binding */
     rendering_state.tri_pipeline.material_texture=false;
-    generation++; cursor=commands; assert(!gfx_native_try(&cursor)); /* MODIFYVTX rejected. */
+    cursor=commands; assert(gfx_native_try(&cursor));
+    assert(drawn_vertices!=first_snapshot && drawn_vertices[1].x==2 && first_snapshot[1].x==1);
+    commands[1].words.w0=0x02000000;
+    cursor=commands; assert(!gfx_native_try(&cursor)); /* MODIFYVTX rejected. */
     commands[1].words.w0=(G_TRI1<<24)|(2<<8)|4;
-    generation++; immutable=false; cursor=commands; assert(!gfx_native_try(&cursor));
-    immutable=true; generation++;
+    cursor=commands; assert(gfx_native_try(&cursor)); /* A previous failed build is retried. */
+    readable=false; cursor=commands; assert(!gfx_native_try(&cursor));
+    readable=true;
     rsp.modelview_matrix_stack[0][3][0]=20; cursor=commands; assert(!gfx_native_try(&cursor)); /* bounds */
     rsp.modelview_matrix_stack[0][3][0]=0; cursor=commands; assert(gfx_native_try(&cursor));
     validations=validation_calls;
-    rsp.segments[6]=(void*)1; cursor=commands; assert(gfx_native_try(&cursor));
-    assert(validation_calls>validations); /* segment remap forces a rebuild */
-    struct NativeMesh bad={0};
+    rsp.segments[9]=(void*)1; cursor=commands; assert(gfx_native_try(&cursor));
+    assert(validation_calls>validations); /* Every segment remap forces a rebuild. */
+    static struct NativeMesh bad;
+    Gfx dynamic_commands[3];
+    memcpy(dynamic_commands,commands,sizeof(commands));
+    dynamic_commands[1].words.w0=0x02000000;
+    unsigned victim=sNativeMeshVictim;
+    cursor=dynamic_commands; assert(!gfx_native_try(&cursor));
+    assert(sNativeMeshVictim==victim); /* Unsupported suffixes leave cached meshes intact. */
+    dynamic_commands[1]=commands[1];
+    cursor=dynamic_commands; assert(gfx_native_try(&cursor)); /* Reused dynamic DL address. */
     commands[1].words.w0=(G_TRI1<<24)|(2<<8)|6;
     assert(!gfx_native_build(&bad,commands)); /* inherited/unloaded slot */
     commands[1].words.w0=(G_TRI1<<24)|(2<<8)|5;
@@ -151,10 +177,10 @@ int main(void) {
     rendering_state.tri_pipeline.tex_u_scale[0]=1.0f/32;
     rendering_state.tri_pipeline.tex_v_scale[0]=1.0f/32;
     rsp.texture_scaling_factor.s=rsp.texture_scaling_factor.t=65535;
-    vertices[0].v.tc[0]=64; generation++;
+    vertices[0].v.tc[0]=64;
     cursor=commands; assert(gfx_native_try(&cursor));
     bool found=false;
-    for (unsigned i=0;i<OOT_PSP_NATIVE_MESH_ENTRIES;i++) if (sNativeMeshes[i].generation==generation && sNativeMeshes[i].valid) {
+    for (unsigned i=0;i<OOT_PSP_NATIVE_MESH_ENTRIES;i++) if (sNativeMeshes[i].vertices==drawn_vertices && sNativeMeshes[i].valid) {
         assert(sNativeMeshes[i].vertices[0].u==63.0f/32);
         assert(sNativeMeshes[i].vertices[0].color.a==255); found=true;
     }
@@ -166,7 +192,7 @@ int main(void) {
     rendering_state.tri_pipeline.material_texture=true;
     cursor=commands; assert(!gfx_native_try(&cursor)); /* MM CPU-combined material keeps its own texture binding */
     rendering_state.tri_pipeline.material_texture=false;
-    generation++; cursor=commands; assert(!gfx_native_try(&cursor)); /* no overwrite of submitted buffers */
+    vertices[0].v.tc[0]++; cursor=commands; assert(!gfx_native_try(&cursor)); /* no overwrite of submitted buffers */
     puts("native mesh cache tests passed");
 }
 '''

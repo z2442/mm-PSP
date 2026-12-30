@@ -55,6 +55,7 @@ declarations += section("struct TriPipelineState {", "static struct RSP {")
 clipping = function("gfx_clip_lerp_byte") + function("gfx_clip_intersect_scalar") + function("gfx_clip_to_hyperplane_scalar") + section("// Bits for clipping", "static inline float vec3_dot(")
 clipping += section("static inline float vec4_dot(", "static struct LoadedVertex temp_a[12];")
 clipping += section("static struct LoadedVertex temp_a[12];", "static void gfx_flush(void) {")
+clipping += function("gfx_clipped_triangle_cross")
 # Select the portable clipper above, then compile the production PSP emit/flush.
 buffers = "#define TARGET_PSP 1\n" + section("typedef struct psp_fast_t {", "static inline __attribute__((always_inline)) void gfx_two_texture_blend_pass_alphas(")
 state = r'''
@@ -169,6 +170,14 @@ static void check_batch(unsigned expectedMultiply,unsigned expectedBias) {
     assert(buf_num_vert==0 && buf_vbo_len==0 && sBatchDepthBias==0);
 }
 int main(void) {
+    /* A sky tile crossing the eye plane keeps its winding on either side of W=0. */
+    struct LoadedVertex a={._x=-1,._y=1,._w=1}, b={._x=1,._y=1,._w=1}, c={._y=-1};
+    for (int i=-1;i<=1;i++) {
+        c._w=i*0.001f;
+        assert(gfx_clipped_triangle_cross(&a,&b,&c)>0);
+        assert(gfx_clipped_triangle_cross(&b,&c,&a)>0);
+        assert(gfx_clipped_triangle_cross(&c,&b,&a)<0);
+    }
     struct ColorCombiner comb={.vertex_color_source={CC_SHADE,CC_SHADE}};
     struct TriPipelineState* state=&rendering_state.tri_pipeline;
     *state=(struct TriPipelineState){.comb=&comb,.use_texture=true,.two_texture_blend=true};

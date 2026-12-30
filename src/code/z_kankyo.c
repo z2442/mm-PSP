@@ -1804,7 +1804,26 @@ void Environment_DrawSun(PlayState* play) {
             Matrix_Scale(sSunScale, sSunScale, sSunScale, MTXMODE_APPLY);
             MATRIX_FINALIZE_AND_LOAD(POLY_OPA_DISP++, play->state.gfxCtx);
             Gfx_SetupDL54_Opa(play->state.gfxCtx);
+#if PLATFORM_PSP
+            /* Each set of three sun strips is one contiguous 64x64 I4 image.
+             * The original DL loads overlapping strips as I8, which repeats
+             * the image on the GU. Both full I4 maps fit side by side. */
+            static Vtx sun[] = {
+                VTX(-31, -31, 0, 0, 0, 255, 255, 255, 255),
+                VTX(32, -31, 0, 2016, 0, 255, 255, 255, 255),
+                VTX(-31, 32, 0, 0, 2016, 255, 255, 255, 255),
+                VTX(32, 32, 0, 2016, 2016, 255, 255, 255, 255),
+            };
+            gSPMatrix(POLY_OPA_DISP++, &D_01000000, G_MTX_NOPUSH | G_MTX_MUL | G_MTX_MODELVIEW);
+            gDPLoadMultiBlock_4b(POLY_OPA_DISP++, gSun1Tex, 0, 0, G_IM_FMT_I, 64, 64, 0, G_TX_CLAMP, G_TX_CLAMP,
+                                 6, 6, G_TX_NOLOD, G_TX_NOLOD);
+            gDPLoadMultiBlock_4b(POLY_OPA_DISP++, gSunEvening1Tex, 0x100, 1, G_IM_FMT_I, 64, 64, 0,
+                                 G_TX_CLAMP, G_TX_CLAMP, 6, 6, G_TX_NOLOD, G_TX_NOLOD);
+            gSPVertex(POLY_OPA_DISP++, sun, 4, 0);
+            gSP2Triangles(POLY_OPA_DISP++, 0, 1, 2, 0, 2, 1, 3, 0);
+#else
             gSPDisplayList(POLY_OPA_DISP++, gSunDL);
+#endif
         }
 
         CLOSE_DISPS(play->state.gfxCtx);

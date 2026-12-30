@@ -4969,6 +4969,15 @@ static GFX_DL_HANDLER bool gfx_sp_vertex_f3dex2(uint32_t w0, uintptr_t rawAddr) 
 #endif
 
 #if GFX_PSP_GE
+/* Signed projected winding before clipping. A sky tile can have a corner
+ * on the eye plane, so evaluate the determinant without dividing by W. */
+static inline float gfx_clipped_triangle_cross(const struct LoadedVertex* a, const struct LoadedVertex* b,
+                                               const struct LoadedVertex* c) {
+    return a->_x * (c->_y * b->_w - b->_y * c->_w) +
+           a->_y * (b->_x * c->_w - c->_x * b->_w) +
+           a->_w * (c->_x * b->_y - b->_x * c->_y);
+}
+
 static inline __attribute__((always_inline)) float gfx_triangle_cross_homogeneous_vfpu(
     const struct LoadedVertex* v1, const struct LoadedVertex* v2, const struct LoadedVertex* v3) {
     union {
@@ -5311,21 +5320,7 @@ static void gfx_sp_triangles(uint32_t packed0, uint32_t packed1, uint8_t triangl
                  * evaluates both projected edge vectors in parallel. */
                 cross = gfx_triangle_cross_homogeneous_vfpu(v1, v2, v3);
             } else {
-                /* Scripted cameras can sit outside one-sided scene geometry. A
-                 * large back face crossing the frustum must be rejected before it
-                 * is clipped, or it covers the intended cutscene view. */
-                const float invW1 = 1.0f / v1->_w;
-                const float invW2 = 1.0f / v2->_w;
-                const float invW3 = 1.0f / v3->_w;
-                const float dx1 = v1->_x * invW1 - v2->_x * invW2;
-                const float dy1 = v1->_y * invW1 - v2->_y * invW2;
-                const float dx2 = v3->_x * invW3 - v2->_x * invW2;
-                const float dy2 = v3->_y * invW3 - v2->_y * invW2;
-
-                cross = dx1 * dy2 - dy1 * dx2;
-                if ((v1->_w < 0.0f) ^ (v2->_w < 0.0f) ^ (v3->_w < 0.0f)) {
-                    cross = -cross;
-                }
+                cross = gfx_clipped_triangle_cross(v1, v2, v3);
             }
 
             if (((cull_mode == G_CULL_FRONT) && (cross <= 0.0f)) ||

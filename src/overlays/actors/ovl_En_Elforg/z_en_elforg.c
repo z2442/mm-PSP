@@ -628,6 +628,55 @@ s32 EnElforg_OverrideLimbDraw(PlayState* play, s32 limbIndex, Gfx** dList, Vec3f
     return false;
 }
 
+#if PLATFORM_PSP
+/* At fountain crowd distances the limbs are only a few pixels wide. Draw
+ * both animated wings together and use one pose for the four body limbs.
+ * The head sets up the same IA8 material and animated colors as the wings. */
+static Gfx* EnElforg_DrawFountain(EnElforg* this, PlayState* play, Gfx* gfx) {
+    static Vtx body[] = {
+        VTX(0, 111, 0, 256, -243, 255, 255, 255, 255),
+        VTX(-210, -675, 0, 0, 512, 255, 255, 255, 255),
+        VTX(210, -675, 0, 512, 512, 255, 255, 255, 255),
+        VTX(-262, -1077, 0, 0, 1024, 255, 255, 255, 255),
+        VTX(262, -1077, 0, 512, 1024, 255, 255, 255, 255),
+        VTX(-120, -280, 0, -42, 834, 255, 255, 255, 255),
+        VTX(-120, -530, 0, 182, 829, 255, 255, 255, 255),
+        VTX(-890, -580, 0, 5, 1119, 255, 255, 255, 255),
+        VTX(120, -280, 0, -42, 834, 255, 255, 255, 255),
+        VTX(120, -530, 0, 182, 829, 255, 255, 255, 255),
+        VTX(890, -580, 0, 5, 1119, 255, 255, 255, 255),
+    };
+    Vtx* wings = GRAPH_ALLOC(play->state.gfxCtx, 6 * sizeof(Vtx));
+
+    for (s32 i = 0; i < 2; i++) {
+        s16 angle = this->jointTable[STRAY_FAIRY_LIMB_LEFT_WING + i].z;
+        f32 x = Math_CosS(angle) * (i == 0 ? 1.0f : -1.0f);
+        f32 y = Math_SinS(angle) * (i == 0 ? 1.0f : -1.0f);
+        Vtx* v = &wings[3 * i];
+
+        v[0] = (Vtx)VTX(0, 950, 0, 474, 302, 255, 255, 255, 255);
+        v[1] = (Vtx)VTX(1380 * x + 450 * y, 950 + 1380 * y - 450 * x, 0, -9, 749, 255, 255, 255, 255);
+        v[2] = (Vtx)VTX(1380 * x - 450 * y, 950 + 1380 * y + 450 * x, 0, -9, -274, 255, 255, 255, 255);
+    }
+
+    Matrix_Translate(0.0f, this->jointTable[0].y, 0.0f, MTXMODE_APPLY);
+    MATRIX_FINALIZE_AND_LOAD(gfx++, play->state.gfxCtx);
+    gSPDisplayList(gfx++, this->direction < 0 ? gStrayFairyRightFacingHeadDL : gStrayFairyLeftFacingHeadDL);
+    gDPLoadTextureBlock(gfx++, gStrayFairyWingTex, G_IM_FMT_IA, G_IM_SIZ_8b, 16, 16, 0, G_TX_CLAMP, G_TX_CLAMP,
+                        4, 4, G_TX_NOLOD, G_TX_NOLOD);
+    gSPVertex(gfx++, wings, 6, 0);
+    gSP2Triangles(gfx++, 0, 1, 2, 0, 3, 4, 5, 0);
+    gDPLoadTextureBlock(gfx++, gStrayFairyBodyTex, G_IM_FMT_IA, G_IM_SIZ_8b, 16, 32, 0, G_TX_CLAMP, G_TX_CLAMP,
+                        4, 5, G_TX_NOLOD, G_TX_NOLOD);
+    gSPVertex(gfx++, body, 11, 0);
+    gSP2Triangles(gfx++, 0, 1, 2, 0, 1, 3, 2, 0);
+    gSP2Triangles(gfx++, 2, 3, 4, 0, 5, 7, 6, 0);
+    gSP1Triangle(gfx++, 8, 9, 10, 0);
+    gSPDisplayList(gfx++, gStrayFairyGlowDL);
+    return gfx;
+}
+#endif
+
 void EnElforg_Draw(Actor* thisx, PlayState* play) {
     s32 pad;
     EnElforg* this = (EnElforg*)thisx;
@@ -660,9 +709,19 @@ void EnElforg_Draw(Actor* thisx, PlayState* play) {
 
     Matrix_Mult(&play->billboardMtxF, MTXMODE_APPLY);
 
-    POLY_XLU_DISP =
-        SkelAnime_DrawFlex(play, this->skelAnime.skeleton, this->skelAnime.jointTable, this->skelAnime.dListCount,
-                           EnElforg_OverrideLimbDraw, NULL, &this->actor, POLY_XLU_DISP);
+#if PLATFORM_PSP
+    /* Retain the full skeleton for close-ups (head taller than 16 pixels). */
+    if (((STRAY_FAIRY_TYPE(thisx) == STRAY_FAIRY_TYPE_FAIRY_FOUNTAIN) ||
+         (STRAY_FAIRY_TYPE(thisx) == STRAY_FAIRY_TYPE_RETURNING_TO_FOUNTAIN)) &&
+        (thisx->projectedW * 16.0f > 1500.0f * thisx->scale.y * play->projectionMtxFDiagonal.y * 136.0f)) {
+        POLY_XLU_DISP = EnElforg_DrawFountain(this, play, POLY_XLU_DISP);
+    } else
+#endif
+    {
+        POLY_XLU_DISP =
+            SkelAnime_DrawFlex(play, this->skelAnime.skeleton, this->skelAnime.jointTable, this->skelAnime.dListCount,
+                               EnElforg_OverrideLimbDraw, NULL, &this->actor, POLY_XLU_DISP);
+    }
 
     CLOSE_DISPS(play->state.gfxCtx);
 }

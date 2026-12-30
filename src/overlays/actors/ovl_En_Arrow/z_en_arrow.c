@@ -713,6 +713,27 @@ void EnArrow_Draw(Actor* thisx, PlayState* play) {
                      MTXMODE_APPLY);
         Matrix_Translate(0.0f, 0.0f, 460.0f, MTXMODE_APPLY);
 
+#if PLATFORM_PSP
+        /* The original material reads the active framebuffer through segment 0x0F.
+         * Map its highlight directly onto the bubble and blend over the scene. */
+        Gfx_SetupDL25_Xlu(play->state.gfxCtx);
+        func_800B8118(&this->actor, play, 0);
+        gSPClearGeometryMode(POLY_XLU_DISP++, G_FOG | G_CULL_BOTH);
+        gDPSetRenderMode(POLY_XLU_DISP++, G_RM_PASS, G_RM_AA_ZB_XLU_SURF2);
+        gSPSetGeometryMode(POLY_XLU_DISP++, G_LIGHTING | G_TEXTURE_GEN);
+        gSPTexture(POLY_XLU_DISP++, 0x1000, 0x1000, 0, G_TX_RENDERTILE, G_ON);
+        gDPLoadTextureBlock_4b(POLY_XLU_DISP++, gameplay_keep_Tex_06EB80, G_IM_FMT_I, 64, 64, 0,
+                              G_TX_CLAMP, G_TX_CLAMP, 6, 6, G_TX_NOLOD, G_TX_NOLOD);
+        gDPSetPrimColor(POLY_XLU_DISP++, 0, 0, 255, 255, 230, spA4);
+        gDPSetEnvColor(POLY_XLU_DISP++, 175, 195, 100, 55);
+        gDPSetCombineLERP(POLY_XLU_DISP++, PRIMITIVE, ENVIRONMENT, TEXEL0, ENVIRONMENT,
+                          PRIMITIVE, ENVIRONMENT, TEXEL0, ENVIRONMENT, COMBINED, 0, 1, 0, 0, 0, 0, COMBINED);
+        if (this->actor.speed == 0.0f) {
+            Matrix_ReplaceRotation(&play->billboardMtxF);
+        }
+        MATRIX_FINALIZE_AND_LOAD(POLY_XLU_DISP++, play->state.gfxCtx);
+        gSPDisplayList(POLY_XLU_DISP++, this->actor.speed == 0.0f ? gameplay_keep_DL_06F9F0 : gameplay_keep_DL_06FAE0);
+#else
         if (this->actor.speed == 0.0f) {
             func_800B8118(&this->actor, play, 0);
 
@@ -738,6 +759,7 @@ void EnArrow_Draw(Actor* thisx, PlayState* play) {
             gSPDisplayList(POLY_OPA_DISP++, gameplay_keep_DL_06FAE0);
         }
 
+#endif
         CLOSE_DISPS(play->state.gfxCtx);
 
         return;

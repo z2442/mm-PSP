@@ -58,4 +58,16 @@ typedef enum OotPspHudAnchor {
 #define MM_PSP_MOTION_BLUR_ENV_G  0x55
 #define MM_PSP_MOTION_BLUR_RESET  0x01
 
+/* Widescreen presentation queries implemented by the PSP renderer.
+ * GetFullscreenAspectRatio returns the physical display aspect of the active
+ * fullscreen viewport (for example 480/272 on the LCD, not exact 16:9).
+ * GetHudPositionScale returns fullscreen aspect / (4:3): the factor that maps
+ * full-width world-projected X offsets into centered 4:3 HUD pane offsets.
+ * HudProjectedX applies that factor about the screen center to a screen X
+ * coordinate (0..SCREEN_WIDTH, as returned by Actor_GetScreenPos), so 2D HUD
+ * elements that track world-space targets stay aligned under Hor+. */
+float OotPspGfx_GetFullscreenAspectRatio(void);
+float OotPspGfx_GetHudPositionScale(void);
+float OotPspGfx_HudProjectedX(float screenX);
+
 #endif

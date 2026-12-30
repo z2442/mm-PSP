@@ -42,7 +42,7 @@ static struct { void (*finish_render)(void); } renderApi = {finishRender};
 static __attribute__((unused)) typeof(windowApi)* gfx_wapi = &windowApi;
 static __attribute__((unused)) typeof(renderApi)* gfx_rapi = &renderApi;
 static bool dropped_frame;
-static struct { int height; } gfx_current_dimensions = {240};
+static struct { int width, height; } gfx_current_dimensions = {320, 240};
 #define SCR_WIDTH 320
 #define SCR_HEIGHT 240
 #define BUF_WIDTH 320

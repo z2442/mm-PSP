@@ -6,6 +6,9 @@
 
 #include "z_en_ossan.h"
 #include "assets/objects/gameplay_keep/gameplay_keep.h"
+#if PLATFORM_PSP
+#include "oot_psp_gfx_ext.h"
+#endif
 
 #define FLAGS (ACTOR_FLAG_ATTENTION_ENABLED | ACTOR_FLAG_FRIENDLY | ACTOR_FLAG_UPDATE_CULLING_DISABLED)
 
@@ -293,7 +296,12 @@ void EnOssan_UpdateCursorPos(PlayState* play, EnOssan* this) {
     s16 screenPosY;
 
     Actor_GetScreenPos(play, &this->items[this->cursorIndex]->actor, &screenPosX, &screenPosY);
+#if PLATFORM_PSP
+    /* Map the world-projected target position into the 4:3 HUD pane. */
+    this->cursorPos.x = OotPspGfx_HudProjectedX(screenPosX);
+#else
     this->cursorPos.x = screenPosX;
+#endif
     this->cursorPos.y = screenPosY;
 }
 

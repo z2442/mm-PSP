@@ -420,10 +420,15 @@ static void *gfx_scegu_vram_cpu_addr(const void *vramBuffer) {
 }
 
 static bool gfx_scegu_read_depth(int32_t x, int32_t y, uint16_t *depth) {
-    const float scale = (float)gfx_current_dimensions.height / 240.0f;
-    const int32_t screenX = (int32_t)(((float)SCR_WIDTH * 0.5f) + ((x - 160) * scale));
+    /* Logical 320x240 game coordinates map across the active viewport, which
+     * sits centered inside the 480x272 framebuffer on LCD or 720x480 on TV.
+     * Include that origin so the sampled pixel matches the drawn world/HUD. */
+    const int32_t originX = (SCR_WIDTH - (int32_t)gfx_current_dimensions.width) / 2;
+    const int32_t originY = (SCR_HEIGHT - (int32_t)gfx_current_dimensions.height) / 2;
+    const int32_t screenX =
+        originX + (int32_t)((float)x * (float)gfx_current_dimensions.width / 320.0f);
     const int32_t screenY =
-        (int32_t)((((float)SCR_HEIGHT - gfx_current_dimensions.height) * 0.5f) + (y * scale));
+        originY + (int32_t)((float)y * (float)gfx_current_dimensions.height / 240.0f);
     const volatile uint16_t *depthBuffer;
 
     if (sDepthBuffer == NULL || screenX < 0 || screenX >= SCR_WIDTH || screenY < 0 || screenY >= SCR_HEIGHT) {
@@ -1163,6 +1168,7 @@ void gfx_scegu_render_first_boot_progress(uint32_t progressPermille, const char*
                                   error ? "Check the ROM and restart" : "First launch only - do not power off",
                                   0.48f, gfx_scegu_rgba(170, 190, 180, 255), gfx_scegu_rgba(0, 0, 0, 160),
                                   INTRAFONT_ALIGN_CENTER);
+    texman_invalidate_clut();
 }
 
 static void gfx_scegu_render_controller_mapping(int selectedIndex, const char* statusMessage, uint8_t highlightRed,
@@ -1693,12 +1699,23 @@ static void gfx_scegu_resample_8bit(const unsigned char *in, int inwidth, int in
 }
 
 static void gfx_scegu_upload_texture(const uint8_t *rgba32_buf, int width, int height, unsigned int type) {
+    /* GU samples power-of-two textures up to 512x512. The shared resample
+     * scratch holds 256x256; reject images that cannot fit instead of writing
+     * past the scratch buffer. */
+    if ((rgba32_buf == NULL) || (width <= 0) || (height <= 0) || (width > 512) || (height > 512)) {
+        printf("oot-psp upload rejected %dx%d type=%u\n", width, height, type);
+        return;
+    }
     if (ispow2(width) && ispow2(height)) {
         texman_upload_swizzle(width, height, type, (void *) rgba32_buf);
     } else {
         int scaled_width = nextpow2(width);
         int scaled_height = nextpow2(height);
 
+        if ((scaled_width > 256) || (scaled_height > 256)) {
+            printf("oot-psp resample rejected %dx%d -> %dx%d\n", width, height, scaled_width, scaled_height);
+            return;
+        }
         if (type == GU_PSM_8888) {
             gfx_scegu_resample_32bit((const unsigned int *) rgba32_buf, width, height, (void *) scaled, scaled_width, scaled_height);
             texman_upload_swizzle(scaled_width, scaled_height, type, (void *) scaled);
@@ -2251,6 +2268,7 @@ static void gfx_scegu_invalidate_mode_state(void) {
     sHomeMenuBgCaptureRequested = false;
     sHomeMenuBgCaptured = false;
     texman_invalidate_binding();
+    texman_invalidate_clut();
     active_texture_tile = -1;
     sAppliedShader = NULL;
     sAppliedSamplerStateValid = false;
@@ -2287,6 +2305,8 @@ int gfx_scegu_restore_suspend_context(void) {
     if (result < 0) {
         return result;
     }
+    /* The restored GE context may predate the last intraFont/CLUT change. */
+    texman_invalidate_clut();
     result = sceDisplaySetFrameBuf(gfx_scegu_vram_cpu_addr(sDisplayBuffer), BUF_WIDTH, sColorPixelFormat,
                                    PSP_DISPLAY_SETBUF_IMMEDIATE);
     if (result >= 0) {
@@ -2737,6 +2757,9 @@ void gfx_scegu_render_home_menu(int selectedIndex, int screen, int submenuSelect
     }
 
     gfx_scegu_draw_home_menu_battery(batteryPercent);
+    /* intraFont uses its own paletted glyph textures and CLUT state; force the
+     * next game intensity texture to reload the shared intensity CLUT. */
+    texman_invalidate_clut();
 }
 
 #endif // TARGET_SCEGU

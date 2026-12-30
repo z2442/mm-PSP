@@ -49,3 +49,6 @@ void texman_upload_swizzle(int width, int height, unsigned int type, const void 
 void texman_upload(int width, int height, unsigned int type, const void *buffer);
 void texman_bind_tex(unsigned int num);
 void texman_invalidate_binding(void);
+/* Invalidate only the cached intensity CLUT (after intraFont drawing, a video
+ * mode change or a wake restore). */
+void texman_invalidate_clut(void);

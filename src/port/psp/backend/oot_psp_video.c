@@ -376,7 +376,12 @@ static void OotPspVideo_ResolveMode(OotPspVideoOutput output, OotPspVideoResolut
     mode->displayWidth = useCrt240p ? 320 : 720;
     mode->displayHeight = useCrt240p ? 240 : 480;
     mode->crt240p = useCrt240p;
-    mode->viewportWidth = useCrt240p ? 320 : ((aspect == OOT_PSP_VIDEO_ASPECT_4_3) ? 640 : 720);
+    /* 480i/480p scan out a 720x480 frame that a TV displays at its own aspect
+     * (PAR 8:9 for 4:3, 32:27 for 16:9). Keep the 448/460-line safe height and
+     * choose the width that makes the viewport exactly 4:3 or 16:9 after that
+     * pixel aspect: 672x448 -> 4:3 and 690x460 -> 16:9. The old 640x448 and
+     * 720x460 viewports were 1.27:1 and 1.855:1 on a 4:3/16:9 TV. */
+    mode->viewportWidth = useCrt240p ? 320 : ((aspect == OOT_PSP_VIDEO_ASPECT_4_3) ? 672 : 690);
     mode->viewportHeight = useCrt240p ? 240 : ((aspect == OOT_PSP_VIDEO_ASPECT_4_3) ? 448 : 460);
     mode->dveOutput = (OotPspDve_GetCable() == OOT_PSP_DVE_CABLE_COMPOSITE) ? 2 : 0;
     mode->dveMode = useInterlaced ? 0x1D1 : 0x1D2;
@@ -390,4 +395,17 @@ void OotPspVideo_GetMode(OotPspVideoMode* mode) {
 
 void OotPspVideo_GetActiveMode(OotPspVideoMode* mode) {
     OotPspVideo_ResolveMode(sOotPspVideoActiveOutput, sOotPspVideoActiveResolution, sOotPspVideoActiveAspect, mode);
+}
+
+float OotPspVideo_GetPixelAspect(void) {
+    OotPspVideoMode mode;
+
+    OotPspVideo_GetActiveMode(&mode);
+    if (!mode.tvOutput || mode.crt240p) {
+        /* LCD pixels are square. Native 320x240 240p is a 4:3 signal. */
+        return 1.0f;
+    }
+
+    /* Anamorphic 720x480 scanout: displayed width per height of one pixel. */
+    return (sOotPspVideoActiveAspect == OOT_PSP_VIDEO_ASPECT_4_3) ? (8.0f / 9.0f) : (32.0f / 27.0f);
 }

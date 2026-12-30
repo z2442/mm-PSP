@@ -6,6 +6,9 @@
 
 #include "z_en_fsn.h"
 #include "attributes.h"
+#if PLATFORM_PSP
+#include "oot_psp_gfx_ext.h"
+#endif
 #include "assets/objects/gameplay_keep/gameplay_keep.h"
 
 #define FLAGS (ACTOR_FLAG_ATTENTION_ENABLED | ACTOR_FLAG_FRIENDLY | ACTOR_FLAG_UPDATE_CULLING_DISABLED)
@@ -449,7 +452,12 @@ void EnFsn_UpdateCursorPos(EnFsn* this, PlayState* play) {
     f32 yOffset = 17.0f;
 
     Actor_GetScreenPos(play, &this->items[this->cursorIndex]->actor, &screenPosX, &screenPosY);
+#if PLATFORM_PSP
+    /* Map the world-projected target position into the 4:3 HUD pane. */
+    this->cursorPos.x = OotPspGfx_HudProjectedX(screenPosX) + xOffset;
+#else
     this->cursorPos.x = screenPosX + xOffset;
+#endif
     this->cursorPos.y = screenPosY + yOffset;
     this->cursorPos.z = 1.2f;
 }

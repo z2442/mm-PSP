@@ -56,15 +56,15 @@ static struct {uint32_t bound_texture_id;} rendering_state;
 typedef int GfxTextureSwapState;
 static uint32_t uploads, nextId, dimensionQueries, sourceReads, uploadedFormat;
 static bool runtimeSource;
-static struct RGBA uploaded[128*128], texturePixels[128][128*128];
-static uint32_t textureSizes[128], textureFormats[128], selectedId;
+static struct RGBA uploaded[128*128], texturePixels[160][128*128];
+static uint32_t textureSizes[160], textureFormats[160], selectedId;
 static uint8_t pixels[2][64*64*2];
 static void gfx_material_texture_reset(void);
 static void gfx_flush(void) {}
 static void gfx_texture_cache_clear(void) {gfx_material_texture_reset();}
 static int texman_vram_space_available(uint32_t bytes) {return 1;}
 static int texman_texture_slot_available(void) {return 1;}
-static uint32_t new_texture(void) {assert(nextId<127); return ++nextId;}
+static uint32_t new_texture(void) {assert(nextId<160); return ++nextId;}
 static void select_texture(int slot, uint32_t id) {
  selectedId=id; uploadedFormat=textureFormats[id]; memcpy(uploaded,texturePixels[id],textureSizes[id]);
 }
@@ -399,6 +399,50 @@ for (int phase=0;phase<120;phase++) {
  }
  if (phase>=16) assert(!gfx_material_phase_lookup(&keys[(phase-16)%40]));
 }
+''')
+
+    def test_material_cache_same_frame_and_reuse(self):
+        self.compile_run('''
+setup();
+int blend[16]={2,1,14,1, 2,1,6,1, 0,31,4,31, 0,7,3,7};
+combine(blend);
+memset(pixels[0],255,sizeof(pixels[0])); memset(pixels[1],128,sizeof(pixels[1]));
+uint32_t frame=sTextureCacheFrameSerial;
+/* 128 distinct materials in one frame each get one allocation. */
+for (int i=0;i<128;i++) {
+ rdp.prim_lod_frac=i*2;
+ assert(prepare_material());
+ assert(sMaterialTexture->lastUsedFrame==frame);
+ assert(sMaterialTexture->textureId==(uint32_t)i+1);
+}
+assert(nextId==128 && uploads==128);
+/* A 129th unique material in the same frame must fall back (return false)
+ * instead of overwriting a texture referenced by an already queued draw. */
+uint32_t count=uploads;
+rdp.prim_lod_frac=255;
+assert(!prepare_material());
+assert(uploads==count && nextId==128);
+for (int i=0;i<128;i++) {
+ assert(sMaterialTextures[i].textureId==(uint32_t)i+1);
+ assert(sMaterialTextures[i].lastUsedFrame==frame);
+}
+/* Next frame reuses an idle allocation; texture IDs do not grow. */
+sTextureCacheFrameSerial++;
+assert(prepare_material());
+assert(nextId==128 && uploads==count+1);
+uint32_t reused=sMaterialTexture->textureId;
+assert(reused>=1 && reused<=128);
+assert(sMaterialTexture->lastUsedFrame==sTextureCacheFrameSerial);
+/* Reusing a slot for different dimensions keeps the same texture ID. */
+count=uploads;
+sTextureCacheFrameSerial++;
+for (int i=0;i<2;i++) {
+ rdp.texture_tile[i].masks=4; rdp.texture_tile[i].lrs=60;
+ rdp.texture_tile[i].maskt=4; rdp.texture_tile[i].lrt=60;
+}
+assert(prepare_material());
+assert(sMaterialTexture->width==16 && sMaterialTexture->height==16);
+assert(nextId==128 && uploads==count+1);
 ''')
 
     def test_texture_formats_and_descending_alpha(self):

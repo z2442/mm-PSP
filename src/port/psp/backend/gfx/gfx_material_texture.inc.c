@@ -316,26 +316,40 @@ static bool gfx_prepare_material_texture(void) {
     uint32_t uploadBytes = (((uint32_t)width * (format == GU_PSM_T8 ? 1 : 4) + 15) & ~15U) * (uint32_t)height;
     gfx_flush();
     /* Frames are synchronized before reuse. Never rewrite an allocation
-     * already referenced in this frame, even if its CPU cache entry is old. */
-    MaterialTextureEntry* entry = NULL;
+     * already referenced by a draw queued in this frame. Prefer an idle
+     * allocation with matching dimensions so texman keeps its storage,
+     * otherwise reuse an idle allocation or a free slot instead of leaking a
+     * new texture ID on every material change. */
+    MaterialTextureEntry* matching = NULL;
+    MaterialTextureEntry* oldest = NULL;
+    MaterialTextureEntry* freeEntry = NULL;
     for (int i = 0; i < MATERIAL_TEXTURE_CACHE_SIZE; i++) {
         MaterialTextureEntry* candidate = &sMaterialTextures[i];
-        if (candidate->textureId && candidate->lastUsedFrame != sTextureCacheFrameSerial &&
-            candidate->width == (uint32_t)width && candidate->height == (uint32_t)height &&
-            candidate->format == format &&
-            candidate->key.address[0] == key.address[0] && candidate->key.address[1] == key.address[1] &&
-            (!entry || candidate->lastUsed < entry->lastUsed)) entry = candidate;
+        if (!candidate->textureId) {
+            if (!freeEntry) freeEntry = candidate;
+            continue;
+        }
+        if (candidate->lastUsedFrame == sTextureCacheFrameSerial) continue;
+        if (candidate->width == (uint32_t)width && candidate->height == (uint32_t)height &&
+            (!matching || candidate->lastUsed < matching->lastUsed)) matching = candidate;
+        if (!oldest || candidate->lastUsed < oldest->lastUsed) oldest = candidate;
     }
+    MaterialTextureEntry* entry = matching ? matching : (freeEntry ? freeEntry : oldest);
     if (!entry) {
+        /* All 128 allocations are referenced by earlier draws in this frame.
+         * The caller falls back to its ordinary two-pass path for this draw. */
+        return false;
+    }
+    if (entry != matching) {
         if (!texman_vram_space_available(uploadBytes) || !texman_texture_slot_available()) {
+            /* Reclaim both allocators together and restart from the cleared table. */
             gfx_texture_cache_clear();
+            entry = &sMaterialTextures[0];
         }
-        entry = &sMaterialTextures[0];
-        for (int i = 0; i < MATERIAL_TEXTURE_CACHE_SIZE; i++) {
-            if (!sMaterialTextures[i].textureId) { entry = &sMaterialTextures[i]; break; }
-            if (sMaterialTextures[i].lastUsed < entry->lastUsed) entry = &sMaterialTextures[i];
-        }
+    }
+    if (!entry->textureId) {
         entry->textureId = gfx_rapi->new_texture();
+        if (!entry->textureId) return false;
     }
     entry->lastUsed = ++sMaterialTextureClock;
     entry->lastUsedFrame = sTextureCacheFrameSerial;

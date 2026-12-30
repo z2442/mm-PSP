@@ -60,4 +60,7 @@ const char* OotPspVideo_GetAspectName(void);
 void OotPspVideo_GetMode(OotPspVideoMode* mode);
 void OotPspVideo_GetActiveMode(OotPspVideoMode* mode);
 
+/* Displayed width per height of one pixel for the active video mode. */
+float OotPspVideo_GetPixelAspect(void);
+
 #endif

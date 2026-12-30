@@ -73,6 +73,8 @@ static int gfx_scegu_set_hardware_video_mode(const OotPspVideoMode* mode) {
     assert(mode->tvOutput && !memcmp(mode,&activeMode,sizeof(*mode)));routes++;return failRoute ? -3 : 0;
 }
 static void* gfx_scegu_vram_cpu_addr(const void* p) {return (void*)p;}
+static unsigned clutInvalidations;
+static void texman_invalidate_clut(void) {clutInvalidations++;}
 static int sceDisplaySetFrameBuf(void* p,int width,int format,int sync) {
     assert(p==sDisplayBuffer && width==sBufferWidth && format==sColorPixelFormat && sync==0);
     framebufs++;if(failFramebuf) return -4;front=p;return 0;
@@ -105,6 +107,7 @@ int main(void) {
     }
     assert(saves==50 && restores==50 && routes==50 && framebufs==50);
     assert(invalidations==50 && pacingResets==50 && interpolationResets==100);
+    assert(clutInvalidations==50);
     // An active TV route is restored without changing buffer geometry either.
     activeMode=(OotPspVideoMode){1,768,720,480,640,448};sBufferWidth=768;
     reset();assert(OotPspRenderer_PrepareSuspend());

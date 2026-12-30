@@ -889,7 +889,15 @@ void texman_bind_tex(unsigned int num) {
 }
 
 void texman_invalidate_binding(void) {
+    /* The bound image is unknown after an offscreen pass, but the intensity
+     * CLUT is separate GE state that stays loaded until texman_reset/clear or
+     * an explicit texman_invalidate_clut() call after callback rendering, a
+     * video mode change or a wake restore. Keeping it avoids re-uploading the
+     * palette on every frame. */
     sPspTexGuBound = 0;
+}
+
+void texman_invalidate_clut(void) {
     sIntensityClutApplied = 0;
 }
 

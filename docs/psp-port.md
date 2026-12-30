@@ -112,6 +112,46 @@ GPU shadow generation can select another image internally. The base texture is
 rebound after both layers are prepared. Creating a shader submits the previous
 material's buffered geometry before changing the live GPU state.
 
+Display output is Hor+ widescreen rather than a stretched 4:3 image. Fullscreen
+perspective views use the physical display aspect: square pixels on the LCD
+(480x272 is 1.765:1, not exact 16:9), anamorphic TV pixels (PAR 8:9 for 4:3 and
+32:27 for 16:9), and square pixels for native 320x240 240p. Vertical FOV and the
+depth range stay unchanged; sub-viewports keep their own projection aspect. TV
+480i/480p viewports are 672x448 in 4:3 and 690x460 in 16:9 inside the 720x480
+scanout frame; LCD viewports are 362x272 in 4:3 and 480x272 in 16:9. The
+`16:9 Stretch` option keeps the original 4:3 world projection and expands it in
+the full-screen viewport; only anchored HUD sections receive the pane scale and
+anchor offset.
+
+Orthographic full-screen 2D content (HUD, menus, text, scissor windows and
+texture-rectangle edge extension) is fitted to a centered 4:3 pane whose scale
+is (4:3)/presentation aspect. `OOT_PSP_HUD_ANCHOR_LEFT`/`RIGHT` move that pane to
+a screen edge; `NONE` and `CENTER` keep it centered. Orthographic projections are
+identified from the loaded matrix's homogeneous w column, also after matrix
+multiplication, so full-screen perspective 2D quads (pause, title, file-select)
+shrink with the Hor+ projection and coincide with the centered texrect pane.
+Sub-viewports such as the A-button prompt use the same pane mapping for their
+viewport and scissor, so they stay beside the 2D HUD at their own aspect. The
+lock-on reticle multiplies its world-projected X by presentation aspect/(4:3) to
+stay on target; the shop selection cursors (`EnFsn`, `EnOssan`, `EnSob1`,
+`EnTrt`) apply the same conversion with `OotPspGfx_HudProjectedX`. Scissors are
+resolved against the view that draws, because the view-apply helpers emit them
+before their viewport and projection commands. Depth readback maps logical
+320x240 coordinates across the active viewport, including the viewport origin
+inside the framebuffer.
+
+Each frame resynchronizes cached GE depth mask, shader, sampler, env color and
+binding state after callback rendering. The material texture cache never
+overwrites an allocation already referenced by a draw queued in the current
+frame; it reuses idle allocations, preferring matching dimensions, instead of
+allocating a new texture ID on every material change, and falls back to the
+ordinary two-pass path when all 128 entries are in use in the same frame.
+Mutable (dynamic) texture sources keep the same-frame guard used for palette
+changes. Texture uploads reject images larger than 512x512 or needing a resample
+target beyond the 256x256 scratch; the intensity CLUT is reloaded after reset,
+cache clear, video mode change, wake or intraFont text rendering instead of
+every frame.
+
 LCD uses triple buffering; TV modes use double buffering to fit VRAM. DVE output
 requires supported hardware, a cable, and `Plugins/dvemgr.prx`. The firmware font
 `flash0:/font/ltn0.pgf` supplies HOME text through intraFont, with a bitmap fallback.
@@ -190,7 +230,15 @@ independent water opacity, and invalidation after asset reloads or cache resets.
 MM's letterbox regression also runs its native bar-drawing function through the
 renderer, checking every row against the scaled scene scissor for all bar sizes
 from 0 to 32 on LCD and TV. Both use the same endpoint rounding so Z-targeting
-cannot leave clear-color gaps along the black bars.
+cannot leave clear-color gaps along the black bars. Widescreen tests compile
+the video-mode table, pixel-aspect and screen-metric helpers, orthographic
+projection selection, view aspect selection, the A-button sub-viewport and
+scissor pane mapping, lock-on reticle and shop cursor alignment, depth readback
+mapping and upload guards, covering LCD 4:3/16:9, TV 4:3/16:9 480i/480p, 240p,
+HUD anchors, perspective/ortho separation and TV pixel aspect. Combiner tests
+fill all 128 material cache entries in one frame, check the 129th entry falls
+back without overwriting in-flight allocations, and verify idle texture-ID and
+dimension reuse across frames.
 On hardware,
 check Clock Town floors and scrolling water, HUD and pause, aiming, animated
 limbs and lighting, state transitions, TV changes, and repeated sleep/wake with

@@ -1,5 +1,6 @@
 #if PLATFORM_PSP
 #include "oot_psp_frame_interpolation.h"
+#include "oot_psp_gfx_ext.h"
 #include "oot_texture_animation.h"
 #endif
 /*
@@ -563,6 +564,12 @@ void Attention_Draw(Attention* attention, PlayState* play) {
         Actor_GetProjectedPos(play, &attention->reticlePos, &projectedPos, &invW);
 
         projectedPos.x = ((SCREEN_WIDTH / 2) * (projectedPos.x * invW)) * projectedPosScale;
+#if PLATFORM_PSP
+        /* The world projection spans the full display width while the HUD
+         * uses a centered 4:3 pane. Scale the horizontal reticle position so
+         * it stays centered on its world-projected target. */
+        projectedPos.x *= OotPspGfx_GetHudPositionScale();
+#endif
         projectedPos.x = CLAMP(projectedPos.x, -SCREEN_WIDTH, SCREEN_WIDTH);
 
         projectedPos.y = ((SCREEN_HEIGHT / 2) * (projectedPos.y * invW)) * projectedPosScale;

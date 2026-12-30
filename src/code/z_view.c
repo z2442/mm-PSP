@@ -2,6 +2,10 @@
 #include "z64shrink_window.h"
 #include "z64view.h"
 
+#if PLATFORM_PSP
+#include "oot_psp_gfx_ext.h"
+#endif
+
 s32 View_ApplyPerspective(View* view);
 s32 View_ApplyOrtho(View* view);
 
@@ -309,6 +313,19 @@ s32 View_Apply(View* view, s32 mask) {
     }
 }
 
+#if PLATFORM_PSP
+static f32 View_PspProjectionAspect(const View* view, f32 aspect) {
+    /* Full-screen 3D views use the physical 16:9/4:3 display aspect so the
+     * horizontal field of view widens (Hor+) while the vertical field of view
+     * and depth range stay unchanged. Sub-viewports keep their own aspect. */
+    if ((view->viewport.leftX == 0) && (view->viewport.rightX == SCREEN_WIDTH) && (view->viewport.topY == 0) &&
+        (view->viewport.bottomY == SCREEN_HEIGHT)) {
+        return OotPspGfx_GetFullscreenAspectRatio();
+    }
+    return aspect;
+}
+#endif
+
 s32 View_ApplyPerspective(View* view) {
     f32 aspect;
     s32 width;
@@ -337,6 +354,9 @@ s32 View_ApplyPerspective(View* view) {
     width = view->viewport.rightX - view->viewport.leftX;
     height = view->viewport.bottomY - view->viewport.topY;
     aspect = (f32)width / (f32)height;
+#if PLATFORM_PSP
+    aspect = View_PspProjectionAspect(view, aspect);
+#endif
 
     guPerspective(projection, &view->perspNorm, view->fovy, aspect, view->zNear, view->zFar, view->scale);
     view->projection = *projection;
@@ -482,6 +502,9 @@ s32 View_ApplyPerspectiveToOverlay(View* view) {
     width = view->viewport.rightX - view->viewport.leftX;
     height = view->viewport.bottomY - view->viewport.topY;
     aspect = (f32)width / (f32)height;
+#if PLATFORM_PSP
+    aspect = View_PspProjectionAspect(view, aspect);
+#endif
 
     guPerspective(projection, &view->perspNorm, view->fovy, aspect, view->zNear, view->zFar, view->scale);
 

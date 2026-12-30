@@ -637,6 +637,7 @@ static bool sFullDisplay;
 static bool sStretchWorld;
 static float sNdcAspectScale = 1.0f;
 static float sWidescreenMarginPixels;
+static bool sProjectionOrtho;
 static float sHudAnchorOffsetPixels;
 static float sHudAnchorOffsetNdc;
 static float sUploadedProjection[4][4] __attribute__((aligned(16)));
@@ -1312,6 +1313,7 @@ static FlameAtlasCacheEntry sFlameAtlasCache[GFX_FLAME_ATLAS_CACHE_SIZE] __attri
 static FlameAtlasCacheEntry* sPreparedFlameAtlas;
 static uint32_t sFlameAtlasUseClock;
 static void gfx_material_texture_reset(void);
+static void gfx_update_scissor(void);
 
 static inline uint32_t gfx_next_power_of_two(uint32_t value) {
     if (value <= 1) {
@@ -2458,10 +2460,10 @@ static bool gfx_texture_cache_lookup(int tile, struct TextureHashmapNode **n, co
             const bool needsUpload = dynamic_source || paletteChanged;
 
             /* The previous frame is complete before the next one starts, so
-             * its allocation can be overwritten safely. If the same palette
-             * address genuinely acquires two values during one GU list, keep
+             * its allocation can be overwritten safely. If the same mutable
+             * source or palette genuinely changes during one GU list, keep
              * separate entries so an earlier queued draw is not changed. */
-            if (paletteChanged && ((*node)->last_used_frame == sTextureCacheFrameSerial)) {
+            if (needsUpload && ((*node)->last_used_frame == sTextureCacheFrameSerial)) {
                 node = &(*node)->next;
                 continue;
             }
@@ -3789,6 +3791,7 @@ static GFX_DL_HANDLER void gfx_dp_set_combine(uint32_t w0, uint32_t w1);
 #endif
 
 static void gfx_prepare_tri_pipeline_state(bool is_2d) {
+    gfx_update_scissor();
     if (!rendering_state.tri_pipeline_dirty && rendering_state.tri_pipeline.is_2d == is_2d) {
         return;
     }
@@ -4420,8 +4423,13 @@ static inline void gfx_upload_projection_matrix(const float matrix[4][4]) {
 static bool gfx_hud_anchor_enabled(void);
 
 static inline bool gfx_should_adjust_projection(void) {
-    // Stretch keeps the original world projection but preserves anchored HUD proportions.
-    return sHudViewportFullscreen && (!sStretchWorld || gfx_hud_anchor_enabled());
+    /* Full-screen perspective views already carry the Hor+ display aspect
+     * from View_ApplyPerspective. Full-screen orthographic (HUD/menu/2D)
+     * views keep their 4:3 N64 coordinates and are uniformly placed in a
+     * 4:3 pane that can be anchored to the left, center or right edge.
+     * Stretch keeps the original world projection and preserves only
+     * anchored HUD proportions. */
+    return sHudViewportFullscreen && sProjectionOrtho && (!sStretchWorld || gfx_hud_anchor_enabled());
 }
 
 static inline __attribute__((always_inline)) void gfx_apply_projection_matrix(void) {
@@ -4517,6 +4525,14 @@ static GFX_DL_HANDLER bool gfx_flex_outside(unsigned count, uint32_t params) {
 }
 #endif
 
+static bool gfx_is_orthographic_projection(const float m[4][4]) {
+    /* N64 row-vector projection matrices put the homogeneous w term in
+     * column 3: perspective products have (0, 0, -1, 0), while orthographic
+     * products (also after multiplying a viewing matrix) keep
+     * (0, 0, 0, s). Translation lives in row 3, so it must not be tested. */
+    return (m[0][3] == 0.0f) && (m[1][3] == 0.0f) && (m[2][3] == 0.0f) && (m[3][3] != 0.0f);
+}
+
 static GFX_DL_HANDLER void gfx_sp_matrix(uint8_t parameters, const int32_t *addr) {
     float matrix[4][4] __attribute__((aligned(16)));
 #if GFX_PSP_GE
@@ -4539,6 +4555,7 @@ static GFX_DL_HANDLER void gfx_sp_matrix(uint8_t parameters, const int32_t *addr
         } else {
             gfx_matrix_mul(rsp.P_matrix, matrix, rsp.P_matrix);
         }
+        sProjectionOrtho = gfx_is_orthographic_projection(rsp.P_matrix);
         gfx_apply_projection_matrix();
     } else { // G_MTX_MODELVIEW
         if ((parameters & G_MTX_PUSH) && rsp.modelview_matrix_stack_size < MODELVIEW_STACK_SIZE) {
@@ -4586,6 +4603,10 @@ static bool gfx_hud_anchor_enabled(void) {
 }
 
 static inline float gfx_transform_clip_x(float x, float w) {
+    /* Match gfx_apply_projection_matrix exactly. Full-screen orthographic
+     * geometry receives the 4:3 pane scale and anchor offset; perspective
+     * and sub-viewport geometry use their projection unchanged. A wider CPU
+     * clip volume leaves crossing road overlays to the GE's coarse clipping. */
     if (gfx_should_adjust_projection()) {
         const float anchorOffset = gfx_hud_anchor_enabled() ? sHudAnchorOffsetNdc * w : 0.0f;
         return x * sNdcAspectScale + anchorOffset;
@@ -4593,23 +4614,56 @@ static inline float gfx_transform_clip_x(float x, float w) {
     return x;
 }
 
-static void gfx_update_screen_metrics(void) {
+static float gfx_display_pixel_aspect(void) {
+#if defined(TARGET_PSP)
+    /* LCD pixels are square (480x272 is 1.765:1, not exact 16:9). TV modes
+     * scan out a 720x480 frame that is anamorphic for the TV's aspect. */
+    return OotPspVideo_GetPixelAspect();
+#else
+    return 1.0f;
+#endif
+}
+
+static float gfx_fullscreen_aspect(void) {
     const float width = (float)gfx_current_dimensions.width;
     const float height = gfx_current_dimensions.height != 0 ? (float)gfx_current_dimensions.height : 1.0f;
-    float margin = (width - (height * (4.0f / 3.0f))) * 0.5f;
 
+    return (width / height) * gfx_display_pixel_aspect();
+}
+
+static void gfx_update_screen_metrics(void) {
 #if GFX_PSP_GE
     sStretchWorld = OotPspVideo_IsStretchActive();
 #endif
-    gfx_current_dimensions.aspect_ratio = width / height;
-    sNdcAspectScale = width != 0.0f ? (height * (4.0f / 3.0f)) / width : 1.0f;
+    const float width = (float)gfx_current_dimensions.width;
+    const float aspect = gfx_fullscreen_aspect();
+    float paneScale;
+    float margin;
 
+    gfx_current_dimensions.aspect_ratio = aspect;
+    if (width <= 0.0f) {
+        sNdcAspectScale = 1.0f;
+        sWidescreenMarginPixels = 0.0f;
+        sHudAnchorOffsetPixels = 0.0f;
+        sHudAnchorOffsetNdc = 0.0f;
+        return;
+    }
+
+    /* N64 2D content is 4:3. On a wider display it keeps its proportions in
+     * a centered 4:3 pane; HUD anchors move that pane to the screen edges.
+     * On the slightly narrow 362x272 LCD 4:3 viewport the pane scales up to
+     * the frame width (the margin clamps to zero) to match the projection
+     * aspect so world and HUD stay aligned. */
+    paneScale = (4.0f / 3.0f) / aspect;
+    margin = width * (1.0f - paneScale) * 0.5f;
     if (margin < 0.0f) {
         margin = 0.0f;
     }
+
+    sNdcAspectScale = paneScale;
     sWidescreenMarginPixels = margin;
-    sHudAnchorOffsetPixels = gfx_hud_anchor_direction() * sWidescreenMarginPixels;
-    sHudAnchorOffsetNdc = width != 0.0f ? 2.0f * sHudAnchorOffsetPixels / width : 0.0f;
+    sHudAnchorOffsetPixels = gfx_hud_anchor_direction() * margin;
+    sHudAnchorOffsetNdc = 2.0f * sHudAnchorOffsetPixels / width;
 }
 
 static float gfx_widescreen_margin_pixels(void) {
@@ -4618,6 +4672,45 @@ static float gfx_widescreen_margin_pixels(void) {
 
 static float gfx_hud_anchor_offset_pixels(void) {
     return sHudAnchorOffsetPixels;
+}
+
+/* Framebuffer pixels per logical N64 pixel across the 4:3 pane. Square-pixel
+ * LCD output equals RATIO_Y; anamorphic TV output keeps its pixel aspect. */
+static float gfx_hud_x_scale(void) {
+    if (gfx_current_dimensions.width == 0) {
+        return 1.0f;
+    }
+    return ((float)gfx_current_dimensions.width * sNdcAspectScale) / (float)SCREEN_WIDTH;
+}
+
+static bool gfx_stretch_active(void) {
+#if GFX_PSP_GE
+    return OotPspVideo_IsStretchActive() != 0;
+#else
+    return false;
+#endif
+}
+
+float OotPspGfx_GetFullscreenAspectRatio(void) {
+    /* 16:9 Stretch keeps the original 4:3 world projection and expands it in
+     * the full-screen viewport, so the horizontal field of view must not
+     * widen. HUD and anchor metrics still use the display aspect above. */
+    if (gfx_stretch_active()) {
+        return (float)SCREEN_WIDTH / (float)SCREEN_HEIGHT;
+    }
+    return gfx_fullscreen_aspect();
+}
+
+float OotPspGfx_GetHudPositionScale(void) {
+    /* aspect / (4/3) = 1 / paneScale: converts world-projected NDC positions
+     * into the centered 4:3 pane used by orthographic 2D drawing. */
+    return gfx_fullscreen_aspect() / (4.0f / 3.0f);
+}
+
+float OotPspGfx_HudProjectedX(float screenX) {
+    const float center = (float)SCREEN_WIDTH * 0.5f;
+
+    return center + ((screenX - center) * OotPspGfx_GetHudPositionScale());
 }
 
 struct ShaderProgram {
@@ -5718,9 +5811,15 @@ static void gfx_calc_and_set_viewport(const Vp_t *viewport) {
     sHudViewportFullscreen =
         (x <= 0.0f) && (y <= 0.0f) && (width >= SCREEN_WIDTH) && (height >= SCREEN_HEIGHT);
     
-    if (gfx_hud_anchor_enabled() && !sHudViewportFullscreen) {
-        width *= RATIO_Y;
-        x = (x * RATIO_Y) + gfx_widescreen_margin_pixels() + gfx_hud_anchor_offset_pixels();
+    /* Sub-viewports (the A-button prompt) sit inside the same 4:3 pane as
+     * 2D HUD content. Full-screen viewports span the whole frame and get the
+     * pane scale from the orthographic projection or the Hor+ perspective
+     * aspect instead. */
+    if (!sHudViewportFullscreen) {
+        const float xScale = gfx_hud_x_scale();
+
+        width *= xScale;
+        x = (x * xScale) + gfx_widescreen_margin_pixels() + gfx_hud_anchor_offset_pixels();
     } else {
         width *= RATIO_X;
         x *= RATIO_X;
@@ -5844,9 +5943,22 @@ static int gfx_screen_edge_y(int32_t y) {
     return y * (int)gfx_current_dimensions.height / (4 * SCREEN_HEIGHT);
 }
 
-static void gfx_dp_set_scissor(uint32_t mode, uint32_t ulx, uint32_t uly, uint32_t lrx, uint32_t lry) {
-    _UNUSED(mode);
+typedef struct RdpScissorBounds {
+    uint32_t ulx, uly, lrx, lry;
+} RdpScissorBounds;
+static RdpScissorBounds sRdpScissor;
 
+/* Resolve the RDP scissor from its logical N64 coordinates. Full-screen
+ * perspective views span the full frame width, while full-screen orthographic
+ * views, sub-viewports and anchored HUD sections live in the 4:3 pane. The
+ * view-apply helpers emit their scissor before the viewport and projection
+ * commands, so this runs again whenever a draw is prepared instead of trusting
+ * the view that was active when the command was decoded. */
+static void gfx_update_scissor(void) {
+    const uint32_t ulx = sRdpScissor.ulx;
+    const uint32_t uly = sRdpScissor.uly;
+    const uint32_t lrx = sRdpScissor.lrx;
+    const uint32_t lry = sRdpScissor.lry;
     float x = ulx / 4.0f * RATIO_X;
     float width = (lrx - ulx) / 4.0f * RATIO_X;
     /* Quantize the top/bottom endpoints before converting to GU's bottom
@@ -5854,25 +5966,36 @@ static void gfx_dp_set_scissor(uint32_t mode, uint32_t ulx, uint32_t uly, uint32
      * pixels, exposing the clear color between MM's scene and black bars. */
     const uint32_t top = gfx_screen_edge_y(uly);
     const uint32_t bottom = gfx_screen_edge_y(lry);
+    struct XYWidthHeight scissor;
 
-    /* HUD scissor windows must follow the same aspect correction and anchor
-     * as HUD vertices. Keep full-width scissors covering the whole display. */
-    if (gfx_hud_anchor_enabled() && ((ulx != 0) || (lrx < SCREEN_WIDTH * 4))) {
-        x = ulx / 4.0f * RATIO_Y + gfx_widescreen_margin_pixels() + gfx_hud_anchor_offset_pixels();
-        width = (lrx - ulx) / 4.0f * RATIO_Y;
+    /* Full-width scissors keep covering the whole display (letterbox bars,
+     * full-screen fills). */
+    if ((!sHudViewportFullscreen || sProjectionOrtho || gfx_hud_anchor_enabled()) &&
+        ((ulx != 0) || (lrx < SCREEN_WIDTH * 4))) {
+        const float xScale = gfx_hud_x_scale();
+
+        x = (ulx / 4.0f) * xScale + gfx_widescreen_margin_pixels() + gfx_hud_anchor_offset_pixels();
+        width = ((lrx - ulx) / 4.0f) * xScale;
     }
-    
-    struct XYWidthHeight scissor = {
-        x, gfx_current_dimensions.height - bottom, width, bottom - top
-    };
 
+    scissor = (struct XYWidthHeight){ x, gfx_current_dimensions.height - bottom, width, bottom - top };
     if (memcmp(&rdp.scissor, &scissor, sizeof(scissor)) == 0) {
         return;
     }
     rdp.scissor = scissor;
-    
     rdp.viewport_or_scissor_changed = true;
     gfx_mark_tri_pipeline_dirty();
+}
+
+static void gfx_dp_set_scissor(uint32_t mode, uint32_t ulx, uint32_t uly, uint32_t lrx, uint32_t lry) {
+    _UNUSED(mode);
+
+    if ((sRdpScissor.ulx == ulx) && (sRdpScissor.uly == uly) && (sRdpScissor.lrx == lrx) &&
+        (sRdpScissor.lry == lry)) {
+        return;
+    }
+    sRdpScissor = (RdpScissorBounds){ ulx, uly, lrx, lry };
+    gfx_update_scissor();
 }
 
 static void gfx_dp_set_texture_image(uint32_t format, uint32_t size, uint32_t width, const void* addr) {
@@ -7182,7 +7305,8 @@ static void gfx_dp_texture_rectangle(int32_t ulx, int32_t uly, int32_t lrx, int3
                                                          tileState->maskt, tileState->shiftt,
                                                          tileState->cmt, ySegments);
         const bool coversScreenWidth = (ulx <= 0) && (lrx >= (SCREEN_WIDTH << 2));
-        const float screenScale = RATIO_Y != 0.0f ? RATIO_Y : 1.0f;
+        const float paneScaleX = gfx_hud_x_scale();
+        const float screenScale = paneScaleX != 0.0f ? paneScaleX : 1.0f;
         const int32_t leftExtension =
             lroundf(4.0f * (gfx_widescreen_margin_pixels() + gfx_hud_anchor_offset_pixels()) / screenScale);
         const int32_t rightExtension =
@@ -8687,6 +8811,7 @@ static void gfx_sp_reset() {
     rsp.rdp_half_1 = 0;
     sHudAnchor = OOT_PSP_HUD_ANCHOR_NONE;
     sHudViewportFullscreen = true;
+    sProjectionOrtho = false;
     gfx_update_screen_metrics();
     memset(rsp.segments, 0, sizeof(rsp.segments));
 #if GFX_PSP_GE
@@ -8856,6 +8981,10 @@ void gfx_run(Gfx *commands) {
      * binding cache. */
     rendering_state.bound_texture_id = 0;
     rendering_state.bound_texture_tile = -1;
+    /* gfx_scegu_start_frame() also clears its applied shader, depth mask and
+     * sampler cache because callback rendering can change GE state. Resync
+     * every cached pipeline property once on the first draw of this frame. */
+    rendering_state.backend_state_dirty = true;
     gfx_mark_tri_pipeline_dirty();
     sUploadedProjectionValid = false;
 #if GFX_PSP_GE && defined(OOTDEBUG)

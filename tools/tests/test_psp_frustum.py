@@ -28,7 +28,7 @@ struct LoadedVertex {
     float x,y,z,w,_x,_y,_z,_w,u,v; struct RGBA color;
     uint8_t clip_rej,fog_alpha; uint16_t padding; float normal[3]; uint32_t lighting;
 };
-static bool anchored,sHudViewportFullscreen,sStretchWorld;
+static bool anchored,sHudViewportFullscreen,sStretchWorld,sProjectionOrtho;
 static float sNdcAspectScale,sHudAnchorOffsetNdc,uploaded[4][4];
 static float sUploadedProjection[4][4],sClipProjection[4][4];
 static bool sUploadedProjectionValid;
@@ -47,7 +47,7 @@ static bool gfx_hud_anchor_enabled(void) { return anchored; }
 '''
 projection = section("static inline void gfx_upload_projection_matrix(",
                      "static void gfx_apply_modelview_matrix(")
-clip_x = section("static inline float gfx_transform_clip_x(", "static void gfx_update_screen_metrics(")
+clip_x = section("static inline float gfx_transform_clip_x(", "static float gfx_display_pixel_aspect(")
 # Compile the production transform's projection selection alongside upload and clipping.
 projection_name = re.search(r'const struct GfxVfpuTransformState transformState = \{\s*[^,]+,\s*(\w+(?:\.\w+)?),', source)[1]
 projection += 'static const float (*cpu_projection(void))[4] { return ' + projection_name + '; }\n'
@@ -85,18 +85,21 @@ static void inside(const struct LoadedVertex* v) {
 '''
 tests = r'''
 int main(void) {
-    // The actual load-time clip X must match the projection uploaded to GU
-    // for world geometry, fullscreen anchored HUD and sub-viewport HUD.
-    const float aspects[]={1,272.0f*(4.0f/3)/480,480.0f*(4.0f/3)/720};
-    for (unsigned mode=0;mode<8;mode++) for (unsigned ratio=0;ratio<3;ratio++) {
-        sStretchWorld=mode&4;
-        anchored=mode&1;sHudViewportFullscreen=mode&2;sNdcAspectScale=aspects[ratio];sHudAnchorOffsetNdc=0.2f;
+    // The actual load-time clip X must match the projection uploaded to GU.
+    // Full-screen orthographic (HUD/menu/2D) views receive the 4:3 pane scale
+    // and anchor offset; perspective views already carry the Hor+ aspect from
+    // z_view.c and sub-viewport projections stay unchanged. Stretch keeps the
+    // original world projection and preserves only anchored HUD proportions.
+    const float aspects[]={1,272.0f*(4.0f/3)/480,460.0f*(4.0f/3)/690};
+    for (unsigned mode=0;mode<16;mode++) for (unsigned ratio=0;ratio<3;ratio++) {
+        sProjectionOrtho=mode&1;anchored=mode&2;sHudViewportFullscreen=mode&4;sStretchWorld=mode&8;
+        sNdcAspectScale=aspects[ratio];sHudAnchorOffsetNdc=0.2f;
         memset(rsp.P_matrix,0,sizeof(rsp.P_matrix));
         for (unsigned i=0;i<4;i++) rsp.P_matrix[i][i]=1;
         gfx_apply_projection_matrix();
-        // Stretch skips aspect correction for the world, keeping the HUD anchored.
-        float expectedScale=((mode&2) && (!(mode&4) || (mode&1))) ? aspects[ratio] : 1.0f;
-        float expectedOffset=((mode&2) && (mode&1)) ? 0.2f : 0.0f;
+        bool adjust=(mode&4) && (mode&1) && (!(mode&8) || (mode&2));
+        float expectedScale=adjust ? aspects[ratio] : 1.0f;
+        float expectedOffset=(adjust && (mode&2)) ? 0.2f : 0.0f;
         assert(fabsf(uploaded[0][0]-expectedScale)<0.0001f);
         assert(fabsf(uploaded[3][0]-expectedOffset)<0.0001f);
         for (int step=-24;step<=24;step++) {
@@ -108,7 +111,7 @@ int main(void) {
             assert(fabsf(gfx_transform_clip_x(modelX,1.0f)-gpuX)<0.00005f);
         }
     }
-    sStretchWorld=false;
+    sStretchWorld=false;sProjectionOrtho=false;
     // Matrix-command truncation matters when camera offsets cancel large
     // world coordinates. These positions come from Hyrule Field road meshes.
     // Keep full source precision for later matrix multiplication/cache keys.
@@ -154,7 +157,7 @@ int main(void) {
         assert(count==4);
         for (unsigned i=0;i<count;i++) inside(&out[i]);
     }
-    anchored=false;sHudViewportFullscreen=true;sNdcAspectScale=aspects[1];
+    sProjectionOrtho=false;anchored=false;sHudViewportFullscreen=true;sNdcAspectScale=aspects[1];
     memset(rsp.P_matrix,0,sizeof(rsp.P_matrix));
     rsp.P_matrix[0][0]=1.3f;rsp.P_matrix[1][1]=1.7f;
     rsp.P_matrix[2][2]=-(4000.0f+10)/(4000-10);

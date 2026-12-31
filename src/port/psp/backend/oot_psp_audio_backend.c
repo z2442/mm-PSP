@@ -78,7 +78,7 @@ static volatile s32 sOotPspAudioInitialized = false;
  * source chunk, so allow one extra update while priming the high-water mark. */
 #define OOT_PSP_AUDIO_MAX_UPDATES_PRIME (OOT_PSP_AUDIO_STARTUP_CHUNKS + 1)
 #define OOT_PSP_AUDIO_UPDATE_USEC (1000000U / 60U)
-#define OOT_PSP_AUDIO_EXTERNAL_POOL_SIZE (2 * 1024 * 1024)
+#define OOT_PSP_AUDIO_EXTERNAL_POOL_SIZE (1280 * 1024)
 #define OOT_PSP_AUDIO_ME_TIMEOUT_US 250000
 #define OOT_PSP_AUDIO_ME_WAKE_TIMEOUT_US 5000000
 /* Progress can extend a cold post-wake job, but cannot wait indefinitely. */

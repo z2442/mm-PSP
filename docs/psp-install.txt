@@ -24,7 +24,7 @@ PSP/GAME/MM_PSP/
     data/basrom.z64       (add your own ROM)
 
 Plugins/dvemgr.prx enables TV output on supported PSP models. Open HOME >
-Video Settings to configure it. MM requires PSP-2000/3000/Go expanded memory; PSP-1000 is unsupported.
+Video Settings to configure it. MM supports PSP-1000, PSP-2000/3000/Go, and PPSSPP. On PSP-1000, 60 FPS frame interpolation is disabled to fit in 24 MiB of user RAM.
 
 To regenerate assets, delete data/segments/oot_psp_assets.bin and launch again
 with the ROM still present.

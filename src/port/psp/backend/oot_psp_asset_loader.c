@@ -278,16 +278,26 @@ static void* OotPsp_AllocVolatileCacheMemory(size_t size) {
 }
 
 static void* OotPsp_AllocCacheMemory(size_t size) {
-    OotPspCacheAllocation* allocation = OotPsp_FindFreeCacheAllocation();
+    OotPspCacheAllocation* allocation;
     void* address;
 
+    /* PSP-1000 has only 24 MiB of user RAM. Prefer its volatile partition for
+     * asset caches, then fall back to ordinary user-partition blocks. */
+    if (OotPspDve_GetModel() == 0) {
+        address = OotPsp_AllocVolatileCacheMemory(size);
+        if (address != NULL) {
+            return address;
+        }
+    }
+
+    allocation = OotPsp_FindFreeCacheAllocation();
     if (allocation == NULL) {
         return NULL;
     }
 
     address = malloc(size);
     if (address == NULL) {
-        return OotPsp_AllocVolatileCacheMemory(size);
+        return NULL;
     }
 
     allocation->address = address;
@@ -1155,6 +1165,14 @@ static size_t OotPsp_GetAssetCacheSizeLimit(const OotPspExternalAsset* asset) {
      */
     for (i = 0; i < OOT_PSP_PINNED_ASSET_CACHE_COUNT; i++) {
         if (OotPsp_AssetNameEquals(asset, sOotPspPinnedAssetCaches[i].name)) {
+            /* PSP-1000 has no room to pin the 5.3 MiB Audiotable or the
+             * 3.0 MiB link_animetion. They stream through the packed cache and
+             * the existing audio/animation fallback paths instead. */
+            if ((OotPspDve_GetModel() == 0) &&
+                (OotPsp_AssetNameEquals(asset, OOT_PSP_AUDIOTABLE_ASSET_NAME) ||
+                 OotPsp_AssetNameEquals(asset, OOT_PSP_LINK_ANIMATION_ASSET_NAME))) {
+                return 0;
+            }
             if (asset->vromEnd > asset->vromStart) {
                 return asset->vromEnd - asset->vromStart;
             }
@@ -1268,9 +1286,8 @@ static void OotPsp_PreloadPersistentAssets(void) {
     s32 preloaded[OOT_PSP_PINNED_ASSET_CACHE_COUNT] = { false };
     size_t preloadIndex;
 
-    /* Allocate the largest pinned ranges first. Audiotable is larger than the
-     * entire volatile partition, so it must get a contiguous normal-heap block
-     * before smaller pinned assets are allowed to consume or fragment it. */
+    /* Allocate the largest pinned ranges first so the small PSP-1000 volatile
+     * partition gets the remaining fully resident assets in one block each. */
     for (preloadIndex = 0; preloadIndex < OOT_PSP_PINNED_ASSET_CACHE_COUNT; preloadIndex++) {
         const OotPspExternalAsset* selectedAsset = NULL;
         OotPspPinnedAssetWindowCache* selectedPinned = NULL;

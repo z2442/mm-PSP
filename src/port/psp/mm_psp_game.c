@@ -8,6 +8,7 @@
 #include "libu64/system_heap.h"
 #include "oot_psp_asset_loader.h"
 #include "oot_psp_audio_backend.h"
+#include "oot_psp_dve.h"
 #include "oot_psp_memory.h"
 #include "oot_psp_me_render.h"
 #include "padmgr.h"
@@ -80,6 +81,7 @@ Mtx D_01000000 = gdSPDefMtx(1.0f, 0.0f, 0.0f, 0.0f,
                             0.0f, 0.0f, 0.0f, 1.0f);
 
 u8* gMmPspSystemHeap;
+size_t gMmPspSystemHeapReservedSize;
 static SceUID sMmPspSystemHeapBlockId = -1;
 static SceUID sMmPspRendererBlockIds[MM_PSP_RENDERER_BLOCK_COUNT] = { -1, -1, -1, -1 };
 static size_t sMmPspRendererBlockCount;
@@ -848,8 +850,8 @@ void* MmPspRenderer_Memalign(size_t alignment, size_t size) {
 /* OoT normally gives newlib nearly all remaining RAM, and its shared asset
  * loader allocates whole pinned assets from that heap. MM reserves a small newlib
  * bootstrap heap for firmware fonts, so back those cache malloc/free calls
- * with ordinary user-partition blocks instead. In particular, MM's 5.3 MiB
- * Audiotable cannot fit in the PSP's 4 MiB volatile partition fallback. */
+ * with ordinary user-partition blocks instead. On PSP-1000 the cache prefers
+ * the 4 MiB volatile partition first and falls back to these blocks. */
 void* MmPspAssetCache_Malloc(size_t size) {
     MmPspAssetCacheBlock* allocation = NULL;
     SceUID blockId;
@@ -915,18 +917,24 @@ void MmPspAssetCache_Free(void* address) {
     printf("mm-psp ignored invalid asset cache free address=%p\n", address);
 }
 
+static size_t MmPspGame_GetSystemHeapSize(void) {
+    return (OotPspDve_GetModel() == 0) ? MM_PSP_PHAT_SYSTEM_HEAP_SIZE : MM_PSP_SYSTEM_HEAP_SIZE;
+}
+
 s32 MmPspGame_ReserveHeap(void) {
     void* heap;
+    size_t heapSize;
 
     if (gMmPspSystemHeap != NULL) {
         return true;
     }
 
-    printf("mm-psp startup: allocating 8 MiB game arena (free=%lu, largest=%lu)\n",
-           (unsigned long)sceKernelTotalFreeMemSize(), (unsigned long)sceKernelMaxFreeMemSize());
+    heapSize = MmPspGame_GetSystemHeapSize();
+    printf("mm-psp startup: allocating %lu KiB game arena (free=%lu, largest=%lu)\n",
+           (unsigned long)(heapSize / 1024U), (unsigned long)sceKernelTotalFreeMemSize(),
+           (unsigned long)sceKernelMaxFreeMemSize());
     sMmPspSystemHeapBlockId =
-        sceKernelAllocPartitionMemory(PSP_MEMORY_PARTITION_USER, "MM 8 MiB game arena", PSP_SMEM_Low,
-                                      MM_PSP_SYSTEM_HEAP_SIZE, NULL);
+        sceKernelAllocPartitionMemory(PSP_MEMORY_PARTITION_USER, "MM game arena", PSP_SMEM_Low, heapSize, NULL);
     if (sMmPspSystemHeapBlockId < 0) {
         printf("mm-psp startup: game arena allocation failed: 0x%08lx\n",
                (unsigned long)sMmPspSystemHeapBlockId);
@@ -942,6 +950,7 @@ s32 MmPspGame_ReserveHeap(void) {
     }
 
     gMmPspSystemHeap = heap;
+    gMmPspSystemHeapReservedSize = heapSize;
     return true;
 }
 
@@ -957,14 +966,14 @@ s32 MmPspGame_Init(void) {
     memset(&gIrqMgr, 0, sizeof(gIrqMgr));
     memset(gSegments, 0, sizeof(gSegments));
 
-    gSystemHeapSize = MM_PSP_SYSTEM_HEAP_SIZE;
+    gSystemHeapSize = gMmPspSystemHeapReservedSize;
     SystemHeap_Init(gMmPspSystemHeap, gSystemHeapSize);
     Regs_Init();
     DmaMgr_Init();
     PadMgr_Init(NULL, &gIrqMgr, 0, 0, NULL);
     Sched_Init(&gScheduler, NULL, Z_PRIORITY_SCHED, gViConfigModeType, 1, &gIrqMgr);
     audioOutputResult = OotPspAudioBackend_Init();
-    printf("mm-psp startup: audio output init=%ld external-pool=2MiB\n",
+    printf("mm-psp startup: audio output init=%ld external-pool=1.25MiB\n",
            (long)audioOutputResult);
     OotPspAudio_Init();
     return true;

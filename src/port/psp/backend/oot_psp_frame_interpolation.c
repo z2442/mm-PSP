@@ -107,7 +107,15 @@ typedef struct FrameHistory {
     int camera;
 } FrameHistory;
 
+#if defined(__PSP__)
+#include "oot_psp_dve.h"
+extern void* MmPspAssetCache_Malloc(size_t size);
+static FrameHistory* sHistory;
+#define HISTORY_MISSING() (sHistory == NULL)
+#else
 static FrameHistory sHistory[HISTORY_COUNT];
+#define HISTORY_MISSING() (0)
+#endif
 static unsigned int sCurrent;
 static unsigned int sPrevious = 1;
 /* The sample pair the renderer resolves against, bound per graphics task. */
@@ -132,14 +140,32 @@ static const void* MatrixAddress(const void* address) {
 #endif
 }
 
+void OotPspFrameInterpolation_Init(void) {
+#if defined(__PSP__)
+    if ((sHistory != NULL) || (OotPspDve_GetModel() == 0)) {
+        return;
+    }
+    sHistory = (FrameHistory*)MmPspAssetCache_Malloc(sizeof(FrameHistory) * HISTORY_COUNT);
+    if (sHistory != NULL) {
+        memset(sHistory, 0, sizeof(FrameHistory) * HISTORY_COUNT);
+    }
+#endif
+}
+
 void OotPspFrameInterpolation_Reset(void) {
     unsigned int i;
 
+#if defined(__PSP__)
+    if (sHistory != NULL) {
+#endif
     for (i = 0; i < HISTORY_COUNT; i++) {
         sHistory[i].valid = 0;
     }
 #if defined(TARGET_PC) || defined(TARGET_PSP)
     sHistory[sCurrent].fireCount = 0;
+#endif
+#if defined(__PSP__)
+    }
 #endif
     sRenderValid = 0;
     sRecording = sWorldScope = 0;
@@ -150,6 +176,13 @@ void OotPspFrameInterpolation_Reset(void) {
 void OotPspFrameInterpolation_Begin(const void* state, int scene, int room, int camera, int enabled) {
     FrameHistory* current;
 
+    if (HISTORY_MISSING()) {
+        sPrevious = sCurrent;
+        sCurrent = (sCurrent + 1) % HISTORY_COUNT;
+        sRecording = sWorldScope = 0;
+        sIdentity = state;
+        return;
+    }
     sPrevious = sCurrent;
     sCurrent = (sCurrent + 1) % HISTORY_COUNT;
     current = &sHistory[sCurrent];
@@ -173,21 +206,33 @@ void OotPspFrameInterpolation_Begin(const void* state, int scene, int room, int 
 }
 
 void OotPspFrameInterpolation_SetContext(int scene, int room, int camera) {
+    if (HISTORY_MISSING()) {
+        return;
+    }
     sHistory[sCurrent].scene = scene;
     sHistory[sCurrent].room = room;
     sHistory[sCurrent].camera = camera;
 }
 
 int OotPspFrameInterpolation_HasSample(void) {
-    return sHistory[sCurrent].valid;
+    return !HISTORY_MISSING() && sHistory[sCurrent].valid;
 }
 
 void OotPspFrameInterpolation_SetWorldScope(int enabled) {
+    if (HISTORY_MISSING()) {
+        sWorldScope = 0;
+        sIdentity = NULL;
+        return;
+    }
     sWorldScope = enabled;
     sIdentity = sHistory[sCurrent].state;
 }
 
 void OotPspFrameInterpolation_SetIdentity(const void* identity) {
+    if (HISTORY_MISSING()) {
+        sIdentity = NULL;
+        return;
+    }
     sIdentity = identity != NULL ? identity : sHistory[sCurrent].state;
 }
 
@@ -195,6 +240,9 @@ void OotPspFrameInterpolation_ForgetIdentity(const void* identity) {
     unsigned int pool;
     int i;
 
+    if (HISTORY_MISSING()) {
+        return;
+    }
     /* An actor allocation can be reused for a different actor in the same tick. */
     for (pool = 0; pool < HISTORY_COUNT; pool++) {
 #if defined(TARGET_PC) || defined(TARGET_PSP)
@@ -245,7 +293,7 @@ void OotPspFrameInterpolation_Record(const void* address, const float value[4][4
     unsigned int bucket;
     int index;
 
-    if (!sRecording || !sWorldScope || address == NULL) {
+    if (!sRecording || !sWorldScope || address == NULL || HISTORY_MISSING()) {
         return;
     }
     address = MatrixAddress(address);
@@ -274,8 +322,13 @@ void OotPspFrameInterpolation_Record(const void* address, const float value[4][4
 static char sWeaponStringSite;
 
 void OotPspFrameInterpolation_MarkWeaponString(const void* address) {
-    FrameHistory* current = &sHistory[sCurrent];
-    if (sRecording && sWorldScope) {
+    FrameHistory* current;
+
+    if (HISTORY_MISSING() || !sRecording || !sWorldScope) {
+        return;
+    }
+    current = &sHistory[sCurrent];
+    {
         int index = FindMatrix(current, MatrixAddress(address));
         if (index != NO_INDEX) {
             current->matrices[index].site = &sWeaponStringSite;
@@ -294,11 +347,19 @@ static int FindGroup(FrameHistory* history, const void* identity, const void* si
 }
 
 void OotPspFrameInterpolation_End(void) {
-    FrameHistory* current = &sHistory[sCurrent];
-    FrameHistory* previous = &sHistory[sPrevious];
+    FrameHistory* current;
+    FrameHistory* previous;
     int i;
-    int compatible = previous->valid && current->state == previous->state && current->scene == previous->scene &&
-                     current->room == previous->room && current->camera == previous->camera;
+    int compatible;
+
+    if (HISTORY_MISSING()) {
+        sRecording = sWorldScope = 0;
+        return;
+    }
+    current = &sHistory[sCurrent];
+    previous = &sHistory[sPrevious];
+    compatible = previous->valid && current->state == previous->state && current->scene == previous->scene &&
+                 current->room == previous->room && current->camera == previous->camera;
 
     current->valid = sRecording && current->count != 0;
 #if defined(TARGET_PC) || defined(TARGET_PSP)
@@ -397,22 +458,26 @@ static int CanBlend(const float a[4][4], const float b[4][4], int weaponString) 
 void OotPspFrameInterpolation_CaptureRender(unsigned int* current, unsigned int* previous, int* valid) {
     *current = sCurrent;
     *previous = sPrevious;
-    *valid = sHistory[sCurrent].valid;
+    *valid = !HISTORY_MISSING() && sHistory[sCurrent].valid;
 }
 
 void OotPspFrameInterpolation_BindRender(unsigned int current, unsigned int previous, int valid) {
     sRenderCurrent = current < HISTORY_COUNT ? current : 0;
     sRenderPrevious = previous < HISTORY_COUNT ? previous : 0;
-    sRenderValid = valid && sRenderCurrent != sRenderPrevious;
+    sRenderValid = !HISTORY_MISSING() && valid && sRenderCurrent != sRenderPrevious;
 }
 
 void OotPspFrameInterpolation_Resolve(const void* address, float value[4][4]) {
-    FrameHistory* current = &sHistory[sRenderCurrent];
+    FrameHistory* current;
     int index;
     int row, column;
     const float (*previous)[4];
 
-    if (sFraction >= 1.0f || !sRenderValid || !current->valid) {
+    if (HISTORY_MISSING() || sFraction >= 1.0f || !sRenderValid) {
+        return;
+    }
+    current = &sHistory[sRenderCurrent];
+    if (!current->valid) {
         return;
     }
     address = MatrixAddress(address);
@@ -435,10 +500,11 @@ void OotPspFrameInterpolation_Resolve(const void* address, float value[4][4]) {
 /* Match translucent draw colors by actor and command offset. Ignore
  * embedded data following a branch and never edit a static display list. */
 void OotTexture_RecordEffectColors(Gfx* first, Gfx* end) {
-    FrameHistory* h = &sHistory[sCurrent];
-    if (!sRecording || !sIdentity || !sWorldScope) {
+    FrameHistory* h;
+    if (HISTORY_MISSING() || !sRecording || !sIdentity || !sWorldScope) {
         return;
     }
+    h = &sHistory[sCurrent];
     for (Gfx* cmd = first; cmd < end && h->colorCount < COLOR_CAPACITY; cmd++) {
         uint32_t op = cmd->words.w0;
         if ((op >> 16) == ((G_DL << 8) | G_DL_NOPUSH)) {
@@ -457,8 +523,12 @@ void OotTexture_RecordEffectColors(Gfx* first, Gfx* end) {
 }
 
 void OotTexture_RecordVertexAlpha(Vtx* vertices, unsigned count) {
-    FrameHistory* h = &sHistory[sCurrent];
-    if (!sRecording || h->alphaCount == ALPHA_CAPACITY || count > sizeof(h->alphas[0].alpha)) {
+    FrameHistory* h;
+    if (HISTORY_MISSING() || !sRecording) {
+        return;
+    }
+    h = &sHistory[sCurrent];
+    if (h->alphaCount == ALPHA_CAPACITY || count > sizeof(h->alphas[0].alpha)) {
         return;
     }
     AlphaSample* sample = &h->alphas[h->alphaCount++];
@@ -525,10 +595,11 @@ static void AnimateFades(FrameHistory* h, FrameHistory* old, unsigned pass, unsi
 
 #ifdef TARGET_PSP
 const uint8_t* OotTexture_GetVertexAlpha(const Vtx* vertices, unsigned count) {
-    const FrameHistory* h = &sHistory[sRenderCurrent];
-    if (!sRenderValid) {
+    const FrameHistory* h;
+    if (!sRenderValid || HISTORY_MISSING()) {
         return NULL;
     }
+    h = &sHistory[sRenderCurrent];
     for (int i = 0; i < h->alphaCount; i++) {
         const AlphaSample* sample = &h->alphas[i];
         uintptr_t offset = (uintptr_t)MatrixAddress(vertices) - (uintptr_t)MatrixAddress(sample->vertices);
@@ -541,8 +612,12 @@ const uint8_t* OotTexture_GetVertexAlpha(const Vtx* vertices, unsigned count) {
 #endif
 
 void OotTexture_RecordScroll(Gfx* command, unsigned period) {
-    FrameHistory* history = &sHistory[sCurrent];
-    if (!sRecording || history->scrollCount == SCROLL_CAPACITY) {
+    FrameHistory* history;
+    if (HISTORY_MISSING() || !sRecording) {
+        return;
+    }
+    history = &sHistory[sCurrent];
+    if (history->scrollCount == SCROLL_CAPACITY) {
         return;
     }
     int index = history->scrollCount++;
@@ -554,8 +629,12 @@ void OotTexture_RecordScroll(Gfx* command, unsigned period) {
 }
 
 int OotTexture_RecordTitleFire(uint8_t* dst, const uint8_t* mask, const uint8_t* flame, int scroll) {
-    FrameHistory* current = &sHistory[sCurrent];
-    if (!sRecording || current->fireCount == 9) {
+    FrameHistory* current;
+    if (HISTORY_MISSING() || !sRecording) {
+        return 0;
+    }
+    current = &sHistory[sCurrent];
+    if (current->fireCount == 9) {
         return 0;
     }
     current->fire[current->fireCount].dst = dst;
@@ -610,8 +689,14 @@ static int ScrollOffset(unsigned old, unsigned now, unsigned period, unsigned pa
 }
 
 void OotTexture_AnimateTextures(unsigned pass, unsigned passes) {
-    FrameHistory* current = &sHistory[sRenderCurrent];
-    FrameHistory* previous = &sHistory[sRenderPrevious];
+    FrameHistory* current;
+    FrameHistory* previous;
+
+    if (HISTORY_MISSING()) {
+        return;
+    }
+    current = &sHistory[sRenderCurrent];
+    previous = &sHistory[sRenderPrevious];
     AnimateTitleFire(current, pass, passes);
 #ifdef TARGET_PSP
     for (int i = 0; i < current->alphaCount; i++) {

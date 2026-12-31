@@ -9,11 +9,15 @@ No sibling OoT checkout is needed.
 MM runs on PSP-1000, PSP-2000/3000/Go, and PPSSPP with either memory model.
 The EBOOT requests `MEMSIZE=1`. PSP-2000/3000/Go use the 8 MiB game arena. On
 PSP-1000, which has 24 MiB of user RAM, the game arena is 6 MiB, the 1 MiB
-newlib font/bootstrap heap is unchanged, asset caches prefer the 4 MiB volatile
-partition, and the 60 FPS frame-interpolation history and material phase cache
-are disabled. Renderer storage and temporary conversion/cache allocations use
-separate user-partition blocks. Runtime on PSP-1000 hardware has not been
-verified yet.
+newlib font/bootstrap heap is unchanged, and asset caches prefer the 4 MiB
+volatile partition. Both frame-rate settings are available on every model.
+On PSP-1000 the volatile partition holds the interpolation history, a 192 KiB
+material phase cache, pinned assets and the packed read cache. Audiotable
+and Link animations stream through that cache. Later models keep both assets
+resident and use a 1 MiB material phase cache. Other renderer storage and
+temporary conversion allocations use separate user-partition blocks. The
+low-memory profile has been tested on a PSP Go. A physical PSP-1000 still
+needs verification.
 
 ## Build and install
 

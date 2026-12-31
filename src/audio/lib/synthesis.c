@@ -2,6 +2,7 @@
 #include "audio/synthesis.h"
 #if defined(TARGET_PSP) || defined(PLATFORM_PSP)
 #include "oot_psp_asset_loader.h"
+#include "oot_psp_dve.h"
 #endif
 
 // DMEM Addresses for the RSP
@@ -357,7 +358,9 @@ static s32 MmPspAudioSynth_HasResidentSampleBank(void) {
     AudioTable* table = gAudioCtx.sampleBankTable;
     s32 i;
 
-    if (!MmPspAudioSynth_IsAlignedNativePtr(table)) {
+    /* PSP-1000 streams the entire Audiotable. Avoid locking the loader for
+     * every bank on every streamed note. */
+    if ((OotPspDve_GetModel() == 0) || !MmPspAudioSynth_IsAlignedNativePtr(table)) {
         return false;
     }
     for (i = 0; i < table->header.numEntries; i++) {

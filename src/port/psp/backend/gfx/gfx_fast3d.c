@@ -8725,6 +8725,14 @@ void gfx_init(struct GfxWindowManagerAPI *wapi, struct GfxRenderingAPI *rapi, co
     gfx_rapi = rapi;
     gfx_wapi->init(game_name, start_in_fullscreen);
     gfx_rapi->init();
+#if defined(__PSP__)
+    /* Cache resets can run on the Media Engine, which cannot call PSP kernel allocators. */
+    if (sMaterialPhasePixels == NULL) {
+        sMaterialPhaseCapacity = OotPspDve_GetModel() == 0 ? MATERIAL_PHASE_PHAT_BYTES : MATERIAL_PHASE_CACHE_BYTES;
+        sMaterialPhasePixels = OotPsp_AllocRenderCache(sMaterialPhaseCapacity);
+    }
+#endif
+
     rendering_state.color_combiner_valid = false;
     rendering_state.tri_pipeline_dirty = true;
     rendering_state.backend_state_dirty = true;

@@ -277,6 +277,14 @@ static void* OotPsp_AllocVolatileCacheMemory(size_t size) {
     return address;
 }
 
+void* OotPsp_AllocRenderCache(size_t size) {
+    /* Never take space from the PSP-1000 game arena for optional renderer data. */
+    if (OotPspDve_GetModel() == 0) {
+        return OotPsp_AllocVolatileCacheMemory(size);
+    }
+    return malloc(size);
+}
+
 static void* OotPsp_AllocCacheMemory(size_t size) {
     OotPspCacheAllocation* allocation;
     void* address;
@@ -826,7 +834,7 @@ static OotPspAssetWindowCache* OotPsp_FindPinnedAssetCache(const OotPspExternalA
          * has resolved a pinned entry, use pointer identity and avoid five
          * strcmp calls on every ordinary asset read. */
         if (cache->asset == asset) {
-            return cache->loading ? NULL : cache;
+            return (cache->loading || cache->failed) ? NULL : cache;
         }
 
         if ((cache->asset == NULL) && OotPsp_AssetNameEquals(asset, pinned->name)) {
@@ -1204,11 +1212,6 @@ static s32 OotPsp_EnsureAssetCacheRange(OotPspAssetWindowCache* cache, const Oot
     cache->asset = asset;
     cache->lastUsed = OotPsp_NextAssetCacheClock();
 
-    cacheSizeLimit = OotPsp_GetAssetCacheSizeLimit(asset);
-    if (size > cacheSizeLimit) {
-        return false;
-    }
-
     if ((cache->data != NULL) && (offset >= cache->offset)) {
         cacheOffset = offset - cache->offset;
         if ((cacheOffset <= cache->dataSize) && (size <= (cache->dataSize - cacheOffset))) {
@@ -1231,6 +1234,7 @@ static s32 OotPsp_EnsureAssetCacheRange(OotPspAssetWindowCache* cache, const Oot
     }
 
     if (cache->data == NULL) {
+        cacheSizeLimit = OotPsp_GetAssetCacheSizeLimit(asset);
         capacity = fileSize < cacheSizeLimit ? fileSize : cacheSizeLimit;
         if (size > capacity) {
             return false;
@@ -1248,6 +1252,9 @@ static s32 OotPsp_EnsureAssetCacheRange(OotPspAssetWindowCache* cache, const Oot
         cache->capacity = capacity;
     }
 
+    if (size > cache->capacity) {
+        return false;
+    }
     if (fileSize <= cache->capacity) {
         windowStart = 0;
         windowSize = fileSize;
@@ -1328,10 +1335,13 @@ static void OotPsp_PreloadPersistentAssets(void) {
 
         preloaded[selectedCacheIndex] = true;
         selectedPinned->cache.asset = selectedAsset;
-        if (selectedFileSize > OotPsp_GetAssetCacheSizeLimit(selectedAsset)) {
+        size_t limit = OotPsp_GetAssetCacheSizeLimit(selectedAsset);
+        if (selectedFileSize > limit) {
+            /* A zero limit permanently routes reads through the packed cache. */
+            selectedPinned->cache.failed = limit == 0;
             printf("oot-psp persistent asset deferred cache name=%s size=%lu window=%lu\n",
                    OotPsp_AssetName(selectedAsset), (unsigned long)selectedFileSize,
-                   (unsigned long)OotPsp_GetAssetCacheSizeLimit(selectedAsset));
+                   (unsigned long)limit);
             continue;
         }
 

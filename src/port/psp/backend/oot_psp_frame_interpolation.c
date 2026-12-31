@@ -108,8 +108,7 @@ typedef struct FrameHistory {
 } FrameHistory;
 
 #if defined(__PSP__)
-#include "oot_psp_dve.h"
-extern void* MmPspAssetCache_Malloc(size_t size);
+#include "oot_psp_memory.h"
 static FrameHistory* sHistory;
 #define HISTORY_MISSING() (sHistory == NULL)
 #else
@@ -142,12 +141,13 @@ static const void* MatrixAddress(const void* address) {
 
 void OotPspFrameInterpolation_Init(void) {
 #if defined(__PSP__)
-    if ((sHistory != NULL) || (OotPspDve_GetModel() == 0)) {
+    const size_t bytes = sizeof(FrameHistory) * HISTORY_COUNT;
+    if (sHistory != NULL) {
         return;
     }
-    sHistory = (FrameHistory*)MmPspAssetCache_Malloc(sizeof(FrameHistory) * HISTORY_COUNT);
+    sHistory = OotPsp_AllocRenderCache(bytes);
     if (sHistory != NULL) {
-        memset(sHistory, 0, sizeof(FrameHistory) * HISTORY_COUNT);
+        memset(sHistory, 0, bytes);
     }
 #endif
 }
@@ -189,8 +189,10 @@ void OotPspFrameInterpolation_Begin(const void* state, int scene, int room, int 
     current->count = current->groupCount = current->valid = 0;
 #if defined(TARGET_PC) || defined(TARGET_PSP)
     current->scrollCount = current->colorCount = current->alphaCount = 0;
-    memset(current->colorHeads, 0xff, sizeof(current->colorHeads));
-    memset(current->scrollHeads, 0xff, sizeof(current->scrollHeads));
+    if (enabled) {
+        memset(current->colorHeads, 0xff, sizeof(current->colorHeads));
+        memset(current->scrollHeads, 0xff, sizeof(current->scrollHeads));
+    }
     current->fireCount = current->effectsCompatible = 0;
     current->firstPass = 1;
 #endif
@@ -198,8 +200,10 @@ void OotPspFrameInterpolation_Begin(const void* state, int scene, int room, int 
     current->scene = scene;
     current->room = room;
     current->camera = camera;
-    memset(current->addresses, 0xff, sizeof(current->addresses));
-    memset(current->buckets, 0xff, sizeof(current->buckets));
+    if (enabled) {
+        memset(current->addresses, 0xff, sizeof(current->addresses));
+        memset(current->buckets, 0xff, sizeof(current->buckets));
+    }
     sRecording = enabled;
     sWorldScope = 0;
     sIdentity = state;
@@ -288,7 +292,7 @@ static int FindMatrix(const FrameHistory* history, const void* address) {
 }
 
 void OotPspFrameInterpolation_Record(const void* address, const float value[4][4], const void* site) {
-    FrameHistory* current = &sHistory[sCurrent];
+    FrameHistory* current;
     MatrixRecord* record;
     unsigned int bucket;
     int index;
@@ -296,6 +300,7 @@ void OotPspFrameInterpolation_Record(const void* address, const float value[4][4
     if (!sRecording || !sWorldScope || address == NULL || HISTORY_MISSING()) {
         return;
     }
+    current = &sHistory[sCurrent];
     address = MatrixAddress(address);
     index = FindMatrix(current, address);
     if (index == NO_INDEX) {

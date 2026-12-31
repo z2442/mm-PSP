@@ -137,13 +137,34 @@ static void setup(void) {
 
 
 class CombinerTest(unittest.TestCase):
-    def compile_run(self, body):
+    def compile_run(self, body, flags=()):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)/'test.c'
             path.write_text(harness() + '\nint main(void) {\n' + body + '\nreturn 0;\n}\n')
             subprocess.run(['cc','-std=c11','-Wall','-Werror','-Wno-unused-function',
-                            '-fsanitize=undefined','-I',str(GFX),str(path),'-lm','-o',str(path.with_suffix(''))],check=True)
+                            '-fsanitize=undefined',*flags,'-I',str(GFX),str(path),'-lm','-o',str(path.with_suffix(''))],check=True)
             subprocess.run([str(path.with_suffix(''))],check=True)
+
+    def test_psp_phase_cache_reset_and_wrap(self):
+        # No kernel allocator or model query is available on the Media Engine.
+        self.compile_run('''
+static uint8_t storage[MATERIAL_PHASE_PHAT_BYTES];
+static uint8_t pixels64k[65536];
+MaterialTextureKey keys[4] = {0};
+gfx_material_texture_reset();
+gfx_material_phase_store(&keys[0], pixels64k, sizeof(pixels64k), GU_PSM_8888);
+assert(!gfx_material_phase_lookup(&keys[0]));
+sMaterialPhasePixels = storage;
+sMaterialPhaseCapacity = sizeof(storage);
+for (int i = 0; i < 4; i++) {
+    keys[i].lod = i;
+    gfx_material_phase_store(&keys[i], pixels64k, sizeof(pixels64k), GU_PSM_8888);
+}
+assert(!gfx_material_phase_lookup(&keys[0]));
+for (int i = 1; i < 4; i++) assert(gfx_material_phase_lookup(&keys[i]));
+gfx_material_texture_reset();
+assert(sMaterialPhasePixels == storage && !gfx_material_phase_lookup(&keys[3]));
+''', ('-D__PSP__', '-I', str(GFX.parent)))
 
     def test_cycle_decode_and_scene_equations(self):
         body = '''

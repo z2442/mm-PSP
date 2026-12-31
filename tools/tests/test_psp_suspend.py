@@ -1008,7 +1008,7 @@ static void OotPsp_ClearPackedAssetCache(void) {}
 '''
 cache_functions = ''.join(function(asset_source, name) for name in (
     'OotPsp_UnlockUnusedVolatileMemory', 'OotPsp_LockVolatileMemory', 'OotPsp_FindFreeCacheAllocation',
-    'OotPsp_AllocVolatileCacheMemory', 'OotPsp_AllocCacheMemory', 'OotPsp_FreeCacheMemory',
+    'OotPsp_AllocVolatileCacheMemory', 'OotPsp_AllocRenderCache', 'OotPsp_AllocCacheMemory', 'OotPsp_FreeCacheMemory',
     'OotPsp_InitPackedAssetCache'))
 cache_tests = r'''
 static void reset(int hardware) {
@@ -1021,6 +1021,7 @@ static void reset(int hardware) {
 int main(void) {
     int models[]={-1,1,2,3,4,10};
     for(unsigned i=0;i<sizeof(models)/sizeof(models[0]);i++) {
+        reset(models[i]);assert(OotPsp_AllocRenderCache(1024)==normal && !lockCalls);
         reset(models[i]);assert(OotPsp_AllocCacheMemory(1024)==normal);
         OotPsp_FreeCacheMemory(normal);assert(normalFrees==1 && !volatileCalls);
         normalLimit=0;assert(!OotPsp_AllocCacheMemory(1024));assert(!lockCalls && !volatileCalls);
@@ -1033,6 +1034,10 @@ int main(void) {
         reset(models[i]);normalLimit=0;OotPsp_InitPackedAssetCache();
         assert(!sOotPspPackedCacheData && !volatileCalls && !lockCalls);
     }
+    // Optional renderer storage must never compete with the Phat game arena.
+    reset(0);assert(OotPsp_AllocRenderCache(819564)==volatileRam && !normalCalls);
+    OotPsp_FreeCacheMemory(volatileRam);
+    volatileLimit=0;assert(!OotPsp_AllocRenderCache(1024) && !normalCalls);
     // The Phat prefers volatile RAM for caches and falls back to normal RAM.
     reset(0);assert(OotPsp_AllocCacheMemory(1024)==volatileRam);
     assert(lockCalls==1 && sOotPspVolatileCacheBytes==1024 && !normalCalls);

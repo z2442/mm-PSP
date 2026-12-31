@@ -37,12 +37,15 @@ typedef struct MaterialPhaseEntry {
 static MaterialPhaseEntry sMaterialPhases[MATERIAL_TEXTURE_CACHE_SIZE];
 #if defined(__PSP__)
 #include "oot_psp_dve.h"
-extern void* MmPspAssetCache_Malloc(size_t size);
+/* Leave room for the full interpolation history and 2 MiB of packed reads. */
+#define MATERIAL_PHASE_PHAT_BYTES (192 * 1024)
+static uint32_t sMaterialPhaseCapacity;
 static uint8_t* sMaterialPhasePixels;
 #define MATERIAL_PHASE_MISSING() (sMaterialPhasePixels == NULL)
 #else
 static uint8_t sMaterialPhasePixels[MATERIAL_PHASE_CACHE_BYTES] __attribute__((aligned(16)));
 #define MATERIAL_PHASE_MISSING() (0)
+static const uint32_t sMaterialPhaseCapacity = MATERIAL_PHASE_CACHE_BYTES;
 #endif
 static uint32_t sMaterialPhaseOffset, sMaterialPhaseNext;
 
@@ -52,12 +55,6 @@ static void gfx_material_texture_reset(void) {
     sMaterialTextureClock = 0;
     memset(sMaterialPhases, 0, sizeof(sMaterialPhases));
     sMaterialPhaseOffset = sMaterialPhaseNext = 0;
-#if defined(__PSP__)
-    /* PSP-1000 skips the 1 MiB phase cache to keep normal RAM free. */
-    if ((sMaterialPhasePixels == NULL) && (OotPspDve_GetModel() != 0)) {
-        sMaterialPhasePixels = (uint8_t*)MmPspAssetCache_Malloc(MATERIAL_PHASE_CACHE_BYTES);
-    }
-#endif
 }
 
 static MaterialPhaseEntry* gfx_material_phase_lookup(const MaterialTextureKey* key) {
@@ -71,8 +68,8 @@ static MaterialPhaseEntry* gfx_material_phase_lookup(const MaterialTextureKey* k
 
 static void gfx_material_phase_store(const MaterialTextureKey* key, const uint8_t* pixels,
                                       uint32_t size, uint32_t format) {
-    if (MATERIAL_PHASE_MISSING()) return;
-    if (sMaterialPhaseOffset + size > MATERIAL_PHASE_CACHE_BYTES) sMaterialPhaseOffset = 0;
+    if (MATERIAL_PHASE_MISSING() || size > sMaterialPhaseCapacity) return;
+    if (sMaterialPhaseOffset + size > sMaterialPhaseCapacity) sMaterialPhaseOffset = 0;
     /* Invalidate every old phase overlapped by the circular pixel arena. */
     for (uint32_t i = 0; i < MATERIAL_TEXTURE_CACHE_SIZE; i++) {
         MaterialPhaseEntry* phase = &sMaterialPhases[i];

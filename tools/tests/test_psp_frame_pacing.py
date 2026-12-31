@@ -144,6 +144,9 @@ int main(void) {
     assert(renderTimes[before]==wakeTime && renderTimes[before+1]-wakeTime==16666);
     // A queued frame uses the submission snapshot while the next tick runs.
     reset(60,0,1000);
+    async=1; SchedPsp_SetSynchronousGfx(true); submit();
+    assert(completed==1 && rendered==3 && !deferred);
+    SchedPsp_SetSynchronousGfx(false); reset(60,0,1000);
     async=1;gSegments[6]=42;submit();
     assert(!completed && !rendered && deferred==&task);
     sample=0;gSegments[6]=99;

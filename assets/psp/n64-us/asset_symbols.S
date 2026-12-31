@@ -130660,13 +130660,13 @@
 .equ gameplay_keep_KeyFrameLimbs_085640, 0x04085510
 
 .global gameplay_keep_KeyFrame_0281DC
-.equ gameplay_keep_KeyFrame_0281DC, 0x040281DC
+.equ gameplay_keep_KeyFrame_0281DC, 0x04027DFC
 
 .global gameplay_keep_KeyFrame_06BB0C
-.equ gameplay_keep_KeyFrame_06BB0C, 0x0406BB0C
+.equ gameplay_keep_KeyFrame_06BB0C, 0x0406B7A4
 
 .global gameplay_keep_KeyFrame_083534
-.equ gameplay_keep_KeyFrame_083534, 0x04083534
+.equ gameplay_keep_KeyFrame_083534, 0x04081DB8
 
 .global gameplay_keep_Linkanim_00CFB8
 .equ gameplay_keep_Linkanim_00CFB8, 0x0400CFB8
@@ -131143,22 +131143,22 @@
 .equ gameplay_keep_Tex_0913E0, 0x040913E0
 
 .global gameplay_keep_flexBitFlags_0281DC
-.equ gameplay_keep_flexBitFlags_0281DC, 0x040281DC
+.equ gameplay_keep_flexBitFlags_0281DC, 0x04027DD0
 
 .global gameplay_keep_flexBitFlags_06BB0C
-.equ gameplay_keep_flexBitFlags_06BB0C, 0x0406BB0C
+.equ gameplay_keep_flexBitFlags_06BB0C, 0x0406B750
 
 .global gameplay_keep_flexBitFlags_083534
-.equ gameplay_keep_flexBitFlags_083534, 0x04083534
+.equ gameplay_keep_flexBitFlags_083534, 0x04081AC0
 
 .global gameplay_keep_kfNums_0281DC
-.equ gameplay_keep_kfNums_0281DC, 0x040281DC
+.equ gameplay_keep_kfNums_0281DC, 0x04027DD4
 
 .global gameplay_keep_kfNums_06BB0C
-.equ gameplay_keep_kfNums_06BB0C, 0x0406BB0C
+.equ gameplay_keep_kfNums_06BB0C, 0x0406B758
 
 .global gameplay_keep_kfNums_083534
-.equ gameplay_keep_kfNums_083534, 0x04083534
+.equ gameplay_keep_kfNums_083534, 0x04081B0C
 
 .global gameplay_keep_possiblePadding_000748
 .equ gameplay_keep_possiblePadding_000748, 0x04000748
@@ -131356,13 +131356,13 @@
 .equ gameplay_keep_possiblePadding_085648, 0x04085648
 
 .global gameplay_keep_presetValues_0281DC
-.equ gameplay_keep_presetValues_0281DC, 0x040281DC
+.equ gameplay_keep_presetValues_0281DC, 0x04027DDC
 
 .global gameplay_keep_presetValues_06BB0C
-.equ gameplay_keep_presetValues_06BB0C, 0x0406BB0C
+.equ gameplay_keep_presetValues_06BB0C, 0x0406B76C
 
 .global gameplay_keep_presetValues_083534
-.equ gameplay_keep_presetValues_083534, 0x04083534
+.equ gameplay_keep_presetValues_083534, 0x04081BCC
 
 .global link_animetion_possiblePadding_001C44
 .equ link_animetion_possiblePadding_001C44, 0x07001C44
@@ -140335,7 +140335,7 @@
 .equ object_fall2_KeyFrameLimbs_008898, 0x06008848
 
 .global object_fall2_KeyFrame_005EF4
-.equ object_fall2_KeyFrame_005EF4, 0x06005EF4
+.equ object_fall2_KeyFrame_005EF4, 0x06005DCC
 
 .global object_fall2_Matanimheader_005CF0
 .equ object_fall2_Matanimheader_005CF0, 0x06005CF0
@@ -140356,10 +140356,10 @@
 .equ object_fall2_Vtx_005F10, 0x06005F10
 
 .global object_fall2_flexBitFlags_005EF4
-.equ object_fall2_flexBitFlags_005EF4, 0x06005EF4
+.equ object_fall2_flexBitFlags_005EF4, 0x06005D00
 
 .global object_fall2_kfNums_005EF4
-.equ object_fall2_kfNums_005EF4, 0x06005EF4
+.equ object_fall2_kfNums_005EF4, 0x06005D14
 
 .global object_fall2_possiblePadding_005CE8
 .equ object_fall2_possiblePadding_005CE8, 0x06005CE8
@@ -140371,7 +140371,7 @@
 .equ object_fall2_possiblePadding_005F08, 0x06005F08
 
 .global object_fall2_presetValues_005EF4
-.equ object_fall2_presetValues_005EF4, 0x06005EF4
+.equ object_fall2_presetValues_005EF4, 0x06005D28
 
 .global object_fallVtx_000000
 .equ object_fallVtx_000000, 0x06000000
@@ -153076,10 +153076,10 @@
 .equ object_moonend_KeyFrameLimbs_00E690, 0x0600E658
 
 .global object_moonend_KeyFrame_001214
-.equ object_moonend_KeyFrame_001214, 0x06001214
+.equ object_moonend_KeyFrame_001214, 0x060000CC
 
 .global object_moonend_KeyFrame_00B6F4
-.equ object_moonend_KeyFrame_00B6F4, 0x0600B6F4
+.equ object_moonend_KeyFrame_00B6F4, 0x0600B640
 
 .global object_moonend_Matanimheader_00B540
 .equ object_moonend_Matanimheader_00B540, 0x0600B540
@@ -153142,16 +153142,16 @@
 .equ object_moonend_Tex_0121E0, 0x060121E0
 
 .global object_moonend_flexBitFlags_001214
-.equ object_moonend_flexBitFlags_001214, 0x06001214
+.equ object_moonend_flexBitFlags_001214, 0x06000000
 
 .global object_moonend_flexBitFlags_00B6F4
-.equ object_moonend_flexBitFlags_00B6F4, 0x0600B6F4
+.equ object_moonend_flexBitFlags_00B6F4, 0x0600B5B0
 
 .global object_moonend_kfNums_001214
-.equ object_moonend_kfNums_001214, 0x06001214
+.equ object_moonend_kfNums_001214, 0x06000014
 
 .global object_moonend_kfNums_00B6F4
-.equ object_moonend_kfNums_00B6F4, 0x0600B6F4
+.equ object_moonend_kfNums_00B6F4, 0x0600B5C0
 
 .global object_moonend_possiblePadding_001228
 .equ object_moonend_possiblePadding_001228, 0x06001228
@@ -153169,10 +153169,10 @@
 .equ object_moonend_possiblePadding_00FC58, 0x0600FC58
 
 .global object_moonend_presetValues_001214
-.equ object_moonend_presetValues_001214, 0x06001214
+.equ object_moonend_presetValues_001214, 0x06000038
 
 .global object_moonend_presetValues_00B6F4
-.equ object_moonend_presetValues_00B6F4, 0x0600B6F4
+.equ object_moonend_presetValues_00B6F4, 0x0600B5CC
 
 .global object_moonened_KFAnim_001214
 .equ object_moonened_KFAnim_001214, 0x06001214
@@ -157606,7 +157606,7 @@
 .equ object_syoten_KeyFrameLimbs_001328, 0x060012A0
 
 .global object_syoten_KeyFrame_00023C
-.equ object_syoten_KeyFrame_00023C, 0x0600023C
+.equ object_syoten_KeyFrame_00023C, 0x06000158
 
 .global object_syoten_Matanimheader_001298
 .equ object_syoten_Matanimheader_001298, 0x06001298
@@ -157663,16 +157663,16 @@
 .equ object_syoten_Tex_0045A0, 0x060045A0
 
 .global object_syoten_flexBitFlags_00023C
-.equ object_syoten_flexBitFlags_00023C, 0x0600023C
+.equ object_syoten_flexBitFlags_00023C, 0x06000000
 
 .global object_syoten_kfNums_00023C
-.equ object_syoten_kfNums_00023C, 0x0600023C
+.equ object_syoten_kfNums_00023C, 0x06000024
 
 .global object_syoten_possiblePadding_0018A8
 .equ object_syoten_possiblePadding_0018A8, 0x060018A8
 
 .global object_syoten_presetValues_00023C
-.equ object_syoten_presetValues_00023C, 0x0600023C
+.equ object_syoten_presetValues_00023C, 0x06000034
 
 .global object_tabVtx_000770
 .equ object_tabVtx_000770, 0x06000770

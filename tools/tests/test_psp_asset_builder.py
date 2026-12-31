@@ -12,7 +12,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from tools.psp_port_asset_transform import permutation, word_partitions
+from tools.psp_port_asset_transform import parse_entries, permutation, word_partitions
 
 
 class AssetBuilder:
@@ -180,6 +180,25 @@ const size_t gOotPspExternalAssetCount=sizeof(gOotPspExternalAssets)/sizeof(gOot
         rom[0x20720:0x20720 + len(self.yaz0)] = self.yaz0
         rom[0x20750:0x20760] = self.raw
         return rom
+
+    def test_rejects_pack_with_overwritten_crater_animation(self):
+        entries = parse_entries(ROOT / 'assets/psp/n64-us/asset_segments.c')
+        keep = next(offset for name, _, _, offset in entries if name == 'gameplay_keep')
+        builder = AssetBuilder()
+        self.addCleanup(builder.close)
+        with tempfile.TemporaryDirectory() as directory:
+            pack = Path(directory) / 'data/segments/oot_psp_assets.bin'
+            pack.parent.mkdir(parents=True)
+            with pack.open('wb') as stream:
+                stream.truncate(entries[-1][3] + entries[-1][1])
+                stream.seek(keep + 0x6BB0C)
+                stream.write(struct.pack('<I', 0x00640064))
+            self.assertFalse(builder.ensure(directory))
+            self.assertIn('ROM not found', builder.error)
+            with pack.open('r+b') as stream:
+                stream.seek(keep + 0x6BB0C)
+                stream.write(struct.pack('<I', 0x0406B750))
+            self.assertTrue(builder.ensure(directory))
 
     def test_full_build_handles_mm_symbol_only_segments(self):
         with tempfile.TemporaryDirectory(prefix='mm-extraction-') as directory:

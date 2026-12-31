@@ -390,6 +390,7 @@ Gfx* Play_SetFog(PlayState* this, Gfx* gfx) {
 
 void Play_Destroy(GameState* thisx) {
 #if PLATFORM_PSP
+    SchedPsp_SetSynchronousGfx(false);
     OotPspFrameInterpolation_Reset();
 #endif
     PlayState* this = (PlayState*)thisx;
@@ -1609,6 +1610,12 @@ void Play_Main(GameState* thisx) {
         if (1) {
             *CONTROLLER1(&this->state) = D_801F6C18;
         }
+#if PLATFORM_PSP
+        // The ME stalls on the observatory telescope cutscene. Render this
+        // view on Allegrex while leaving the audio worker active.
+        SchedPsp_SetSynchronousGfx((this->sceneId == SCENE_00KEIKOKU) &&
+                                   (this->actorCtx.flags & ACTORCTX_FLAG_TELESCOPE_ON));
+#endif
         Play_Draw(this);
         *CONTROLLER1(&this->state) = input;
     }

@@ -58,6 +58,7 @@ void Sched_SendGfxCancelMsg(Scheduler* sched);
 
 #if defined(TARGET_PSP)
 void SchedPsp_ResetGfxPacing(void);
+void SchedPsp_SetSynchronousGfx(s32 enabled);
 #endif
 
 void Sched_Init(Scheduler* sched, void* stack, OSPri pri, u8 viModeType, UNK_TYPE arg4, IrqMgr* irqMgr);

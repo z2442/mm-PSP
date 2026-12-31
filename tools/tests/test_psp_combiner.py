@@ -183,6 +183,19 @@ assert(rdp.combine_two_texture_blend_uses_prim_lod && rdp.combine_two_texture_al
         self.compile_run(body)
         print(f'Validated {count} extracted Clock Town combiner commands')
 
+    def test_skybox_tint_and_opaque_crossfade(self):
+        sky = (ROOT / 'src/code/z_vr_box_draw.c').read_text()
+        command = re.search(r'gDPSetCombineLERP\([^,]+,(.*?)\);', sky, re.S)
+        tokens = [token.strip() for token in command[1].split(',')]
+        args = ','.join(('G_ACMUX_' if (i // 4) % 2 else 'G_CCMUX_') + token
+                        for i, token in enumerate(tokens))
+        self.compile_run('setup(); int sky[16] = {' + args + '''};
+combine(sky);
+assert(rdp.combine_mode & SHADER_OPT_TEXTURE_BLEND);
+assert(rdp.combine_two_texture_blend && !rdp.combine_two_texture_multiply);
+assert(rdp.combine_two_texture_blend_uses_prim_lod && !rdp.combine_two_texture_alpha_blend);
+''')
+
     def test_material_pixels_alpha_scroll_and_cache(self):
         self.compile_run('''
 setup();

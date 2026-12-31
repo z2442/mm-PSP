@@ -132,16 +132,32 @@ static s32 OotPspAssetBuilder_CopyUncompressedAsset(SceUID romFd, SceUID outputF
     return true;
 }
 
-static s32 OotPspAssetBuilder_FileHasSize(const char* path, size_t expectedSize) {
+static s32 OotPspAssetBuilder_PackIsCurrent(const char* path, size_t expectedSize) {
     SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
     SceOff size;
+    s32 valid = false;
 
     if (fd < 0) {
         return false;
     }
     size = sceIoLseek32(fd, 0, PSP_SEEK_END);
+    if ((size >= 0) && ((size_t)size == expectedSize)) {
+        // Older US packs have the same length but overwrite the crater animation
+        // header with scale data. Check its first segmented pointer before reuse.
+        for (size_t i = 0; i < gOotPspExternalAssetCount; i++) {
+            const OotPspExternalAsset* asset = &gOotPspExternalAssets[i];
+
+            if (strcmp(asset->name, "gameplay_keep") == 0) {
+                u32 bitFlags;
+
+                valid = OotPspAssetBuilder_ReadAt(fd, asset->fileOffset + 0x6BB0C, &bitFlags, sizeof(bitFlags)) &&
+                        (bitFlags == 0x0406B750);
+                break;
+            }
+        }
+    }
     sceIoClose(fd);
-    return (size >= 0) && ((size_t)size == expectedSize);
+    return valid;
 }
 
 static SceUID OotPspAssetBuilder_OpenRom(char* pathBuffer, size_t pathBufferSize) {
@@ -746,7 +762,7 @@ s32 OotPspAssetBuilder_Ensure(void) {
     expectedSize = gOotPspExternalAssets[gOotPspExternalAssetCount - 1].fileOffset +
                    (gOotPspExternalAssets[gOotPspExternalAssetCount - 1].vromEnd -
                     gOotPspExternalAssets[gOotPspExternalAssetCount - 1].vromStart);
-    if (OotPspAssetBuilder_FileHasSize(outputPath, expectedSize)) {
+    if (OotPspAssetBuilder_PackIsCurrent(outputPath, expectedSize)) {
         return true;
     }
 

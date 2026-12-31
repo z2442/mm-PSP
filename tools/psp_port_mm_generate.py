@@ -186,8 +186,10 @@ def load_backend_tool(name: str):
             # digits (for example REDEADCollision -> EDEADC).  Only the final
             # token can be the extractor's offset, so do not require it to be
             # the sole regex match when deciding whether it names a parent.
+            keyframe_arrays = ("_KeyFrameLimbs_", "_KeyFrame_", "_flexBitFlags_", "_kfNums_", "_presetValues_")
             if matches and (
-                matches[-1].end() != len(symbol_name) or "_KeyFrameLimbs_" in symbol_name
+                matches[-1].end() != len(symbol_name)
+                or symbol_name[: matches[-1].start()].endswith(keyframe_arrays)
             ):
                 return None
             return original_offset_from_name(self, segment_id, segment_size, symbol_name)

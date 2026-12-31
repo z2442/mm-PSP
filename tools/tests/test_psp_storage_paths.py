@@ -66,7 +66,7 @@ static void sceIoMkdir(const char* path,int mode) {
     assert(mode==0777);expect(path,mkdirs++ ? "data/segments" : "data");
 }
 static void sceKernelDelayThread(unsigned delay) { (void)delay; }
-static bool OotPspAssetBuilder_FileHasSize(const char* path,size_t size) {
+static bool OotPspAssetBuilder_PackIsCurrent(const char* path,size_t size) {
     expect(path,"data/segments/oot_psp_assets.bin");assert(size==32);ensures++;return packExists;
 }
 static bool OotPspAssetBuilder_ValidateRom(int fd) { assert(fd==7);return true; }

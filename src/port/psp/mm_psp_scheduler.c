@@ -30,6 +30,11 @@ static u32 sNextGfxPresentationUsec;
 static u32 sGfxPacingRemainder;
 static s32 sGfxPacingInitialized;
 static int sDisplayPaced;
+static s32 sSynchronousGfx;
+
+void SchedPsp_SetSynchronousGfx(s32 enabled) {
+    sSynchronousGfx = enabled;
+}
 
 void SchedPsp_ResetGfxPacing(void) {
     sNextGfxPresentationUsec = 0;
@@ -261,7 +266,7 @@ void Sched_SendNotifyMsg(Scheduler* sc) {
         /* With the Media Engine renderer the frame is drawn while the game
          * builds the next one; completion arrives when it is done, as from
          * the RCP. Null and JPEG tasks queue behind it to keep their order. */
-        if (OotPspMeRender_Enqueue(task, &state)) {
+        if (!sSynchronousGfx && OotPspMeRender_Enqueue(task, &state)) {
             continue;
         }
         OotPspMeRender_WaitIdle();
